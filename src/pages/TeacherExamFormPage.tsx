@@ -1,0 +1,1343 @@
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { ArrowLeft, Plus, ShieldCheck, Sparkles, Trash2 } from 'lucide-react';
+import { AppShell } from '../components/AppShell';
+import { ExamAiFilePanel, type ExamAiFilePanelHandle } from '../components/ExamAiFilePanel';
+import { MathText } from '../components/MathText';
+import { formatDifficulty, formatQuestionType } from '../components/Labels';
+import { useAuthStore } from '../stores/authStore';
+import {
+  DEFAULT_PRACTICE_CONFIG,
+  DEFAULT_PROCTORING_CONFIG,
+  DEFAULT_TRUE_FALSE_SCORING_TABLE,
+  type ExamAccessMode,
+  type ExamMode,
+  type PracticeConfig,
+  type ProctoringConfig,
+  type ShuffleMode,
+} from '../utils/examLogic';
+
+interface SubjectItem {
+  id: number;
+  name: string;
+}
+
+interface ClassItem {
+  id: number;
+  name: string;
+  code: string;
+}
+
+interface BankQuestion {
+  id: number;
+  subjectId: number;
+  type: string;
+  content: string;
+  difficulty: string;
+  chapter: string | null;
+}
+
+interface EssayCriterionForm {
+  id: string;
+  title: string;
+  maxPoints: number;
+  description: string;
+}
+
+const DEFAULT_RUBRIC: EssayCriterionForm[] = [
+  { id: 'c1', title: 'Xác định đúng yêu cầu & phương pháp giải', maxPoints: 3, description: 'Nêu đúng công thức, định hướng hoặc luận điểm chính' },
+  { id: 'c2', title: 'Trình bày lập luận & tính toán chi tiết', maxPoints: 5, description: 'Các bước biến đổi logic, chính xác, đầy đủ' },
+  { id: 'c3', title: 'Kết luận & trình bày khoa học', maxPoints: 2, description: 'Kết quả cuối cùng đúng đơn vị, chữ viết sạch sẽ' },
+];
+
+export function TeacherExamFormPage() {
+  const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const { apiFetch } = useAuthStore();
+  const aiPanelRef = useRef<ExamAiFilePanelHandle | null>(null);
+
+  const [subjects, setSubjects] = useState<SubjectItem[]>([]);
+  const [classes, setClasses] = useState<ClassItem[]>([]);
+  const [bankQuestions, setBankQuestions] = useState<BankQuestion[]>([]);
+  const [orgInfo, setOrgInfo] = useState<{ id: number; name: string } | null>(null);
+
+  const [examFormat, setExamFormat] = useState<'QUIZ' | 'ESSAY'>('QUIZ');
+  const [title, setTitle] = useState('');
+  const [description, setDescription] = useState('');
+  const [subjectId, setSubjectId] = useState<number>(1);
+  const [classId, setClassId] = useState<string>('');
+  const [targetClassIds, setTargetClassIds] = useState<number[]>([]);
+  const [submitForApproval, setSubmitForApproval] = useState(false);
+  const [accessMode, setAccessMode] = useState<ExamAccessMode>('PUBLIC');
+
+  const [tfTable, setTfTable] = useState<Record<string, number>>({
+    ...DEFAULT_TRUE_FALSE_SCORING_TABLE,
+  });
+  const [duration, setDuration] = useState<number>(45);
+  const [maxAttempts, setMaxAttempts] = useState<number>(1);
+  const [examMode, setExamMode] = useState<ExamMode>('EXAM');
+  const [practiceConfig, setPracticeConfig] = useState<PracticeConfig>({
+    ...DEFAULT_PRACTICE_CONFIG,
+  });
+  const [shuffleQuestions, setShuffleQuestions] = useState(true);
+  const [shuffleOptions, setShuffleOptions] = useState(true);
+  const [shuffleMode, setShuffleMode] = useState<ShuffleMode>('FULL');
+  const [questionSections, setQuestionSections] = useState<Record<number, string>>({});
+  const [questionGroups, setQuestionGroups] = useState<{ title: string; context: string }[]>([]);
+  const [questionGroupMap, setQuestionGroupMap] = useState<Record<number, number>>({});
+
+  const [showResultMode, setShowResultMode] = useState<'IMMEDIATE' | 'AFTER_CLOSE' | 'MANUAL'>('IMMEDIATE');
+  const [showLeaderboard, setShowLeaderboard] = useState(true);
+  const [openAt, setOpenAt] = useState('');
+  const [closeAt, setCloseAt] = useState('');
+
+  // Proctoring & Password (Module F)
+  const [examPassword, setExamPassword] = useState('');
+  const [proctoringEnabled, setProctoringEnabled] = useState(false);
+  const [proctoringConfig, setProctoringConfig] = useState<ProctoringConfig>({
+    ...DEFAULT_PROCTORING_CONFIG,
+  });
+
+  // Essay config (Module G)
+  const [essayPrompt, setEssayPrompt] = useState('');
+  const [essaySampleAnswer, setEssaySampleAnswer] = useState('');
+  const [essayMaxScore, setEssayMaxScore] = useState<number>(10);
+  const [essayRubric, setEssayRubric] = useState<EssayCriterionForm[]>(DEFAULT_RUBRIC);
+
+  // Community Library metadata (Module H)
+  const [isPublicLibrary, setIsPublicLibrary] = useState(false);
+  const [gradeLevel, setGradeLevel] = useState('Lớp 12');
+  const [schoolYear, setSchoolYear] = useState('2025-2026');
+  const [textbookPublisher, setTextbookPublisher] = useState('Kết nối tri thức');
+
+  const [pickMode, setPickMode] = useState<'MANUAL' | 'AUTO' | 'AI_FILE'>(() =>
+    searchParams.get('mode') === 'ai' ? 'AI_FILE' : 'MANUAL',
+  );
+  const [selectedIds, setSelectedIds] = useState<number[]>([]);
+  const [aiSelectedCount, setAiSelectedCount] = useState<number>(0);
+  const [autoCount, setAutoCount] = useState<number>(5);
+  const [autoDifficulty, setAutoDifficulty] = useState<'ALL' | 'EASY' | 'MEDIUM' | 'HARD'>('ALL');
+
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    Promise.all([
+      apiFetch('/api/subjects'),
+      apiFetch('/api/classes'),
+      apiFetch('/api/organization/overview').catch(() => null),
+    ]).then(async ([sRes, cRes, oRes]) => {
+      const sData = await sRes.json();
+      const cData = await cRes.json();
+      const subs = sData.subjects ?? [];
+      setSubjects(subs);
+      if (subs.length > 0) setSubjectId(subs[0].id);
+      setClasses(cData.classes ?? []);
+      if (oRes && oRes.ok) {
+        const oData = await oRes.json();
+        if (oData.organization?.id) {
+          setOrgInfo({ id: oData.organization.id, name: oData.organization.name });
+        }
+      }
+    });
+  }, [apiFetch]);
+
+  const fetchBankQuestions = useCallback(
+    async (targetSubjectId: number, resetSelected: boolean) => {
+      try {
+        const res = await apiFetch(`/api/questions?subjectId=${targetSubjectId}&limit=500`);
+        const d = await res.json();
+        setBankQuestions(d.questions ?? []);
+        if (resetSelected) setSelectedIds([]);
+      } catch {
+        // ignore
+      }
+    },
+    [apiFetch],
+  );
+
+  useEffect(() => {
+    if (!subjectId) return;
+    void fetchBankQuestions(subjectId, true);
+  }, [fetchBankQuestions, subjectId]);
+
+  const handleSavedAiToBank = useCallback(
+    (questionIdsInBank: number[]) => {
+      if (questionIdsInBank.length > 0) {
+        setSelectedIds((prev) => Array.from(new Set([...prev, ...questionIdsInBank])));
+      }
+      if (subjectId) {
+        void fetchBankQuestions(subjectId, false);
+      }
+    },
+    [fetchBankQuestions, subjectId],
+  );
+
+  const toggleSelectQuestion = (qId: number) => {
+    setSelectedIds((prev) =>
+      prev.includes(qId) ? prev.filter((id) => id !== qId) : [...prev, qId],
+    );
+  };
+
+  const toggleTargetClass = (cid: number) => {
+    setTargetClassIds((prev) =>
+      prev.includes(cid) ? prev.filter((id) => id !== cid) : [...prev, cid],
+    );
+  };
+
+  const addRubricRow = () => {
+    setEssayRubric((prev) => [
+      ...prev,
+      { id: `c${Date.now()}`, title: '', maxPoints: 1, description: '' },
+    ]);
+  };
+
+  const addQuestionGroup = () => {
+    setQuestionGroups((prev) => [
+      ...prev,
+      { title: `Nhóm đọc hiểu #${prev.length + 1}`, context: '' },
+    ]);
+  };
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setSaving(true);
+    try {
+      let finalQuestionIds = [...selectedIds];
+
+      if (examFormat === 'ESSAY') {
+        if (!essayPrompt.trim()) {
+          throw new Error('Vui lòng nhập nội dung đề bài tự luận.');
+        }
+      } else if (pickMode !== 'AUTO') {
+        if (aiPanelRef.current?.isProcessing()) {
+          throw new Error('AI đang xử lý tệp tài liệu. Vui lòng chờ tạo câu hỏi xong trước khi giao đề.');
+        }
+
+        const aiCount = aiPanelRef.current?.getSelectedCount() ?? 0;
+        if (aiCount > 0 && aiPanelRef.current) {
+          const aiBankIds = await aiPanelRef.current.ensureSavedQuestionIds();
+          finalQuestionIds = Array.from(new Set([...finalQuestionIds, ...aiBankIds]));
+        }
+
+        if (finalQuestionIds.length === 0) {
+          throw new Error(
+            pickMode === 'AI_FILE'
+              ? 'Vui lòng tải tệp lên để AI tạo câu hỏi và tick chọn ít nhất 1 câu vào đề thi.'
+              : 'Vui lòng chọn ít nhất 1 câu hỏi cho đề thi.',
+          );
+        }
+      }
+
+      const primaryClassNum = classId ? Number(classId) : targetClassIds[0] ?? null;
+      const mergedTargets = Array.from(
+        new Set([
+          ...(primaryClassNum ? [primaryClassNum] : []),
+          ...targetClassIds,
+        ]),
+      );
+
+      const sectionPayload: Record<string, string> = {};
+      for (const [qId, sec] of Object.entries(questionSections)) {
+        if (sec.trim()) sectionPayload[qId] = sec.trim();
+      }
+      const groupMapPayload: Record<string, number> = {};
+      for (const [qId, gIdx] of Object.entries(questionGroupMap)) {
+        if (gIdx >= 0 && questionGroups[gIdx]) groupMapPayload[qId] = gIdx;
+      }
+
+      const payload = {
+        title,
+        description: description || null,
+        subjectId,
+        classId: primaryClassNum,
+        targetClassIds: mergedTargets.length > 0 ? mergedTargets : null,
+        organizationId: orgInfo?.id ?? null,
+        submitForApproval: Boolean(orgInfo && submitForApproval),
+        accessMode,
+        examPassword: examPassword.trim() || null,
+        proctoringEnabled: examFormat === 'QUIZ' ? proctoringEnabled : false,
+        proctoringConfig: examFormat === 'QUIZ' && proctoringEnabled ? proctoringConfig : undefined,
+        examFormat,
+        ...(examFormat === 'ESSAY'
+          ? {
+              essayPrompt: essayPrompt.trim(),
+              essaySampleAnswer: essaySampleAnswer.trim() || null,
+              essayMaxScore,
+              essayRubric: essayRubric.filter((r) => r.title.trim().length > 0),
+            }
+          : {}),
+        trueFalseScoringTable: tfTable,
+        duration,
+        maxAttempts,
+        examMode: examFormat === 'ESSAY' ? 'EXAM' : examMode,
+        practiceConfig,
+        shuffleQuestions,
+        shuffleOptions,
+        shuffleMode,
+        questionSections: Object.keys(sectionPayload).length > 0 ? sectionPayload : undefined,
+        questionGroups: questionGroups.filter((g) => g.title.trim().length > 0),
+        questionGroupMap: Object.keys(groupMapPayload).length > 0 ? groupMapPayload : undefined,
+        showResultMode,
+        showLeaderboard,
+        isPublicLibrary,
+        gradeLevel: isPublicLibrary ? gradeLevel : null,
+        schoolYear: isPublicLibrary ? schoolYear : null,
+        textbookPublisher: isPublicLibrary ? textbookPublisher : null,
+        openAt: openAt ? new Date(openAt).toISOString() : null,
+        closeAt: closeAt ? new Date(closeAt).toISOString() : null,
+        ...(examFormat === 'QUIZ'
+          ? pickMode === 'AUTO'
+            ? { autoCriteria: { count: autoCount, difficulty: autoDifficulty } }
+            : { questionIds: finalQuestionIds }
+          : {}),
+      };
+
+      const res = await apiFetch('/api/exams', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Không thể tạo đề thi.');
+      navigate(`/teacher/exams/${data.exam.id}/share`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Lỗi tạo đề thi.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <AppShell
+      title="Tạo đề thi mới"
+      breadcrumb="Đề thi / Thiết lập đề"
+      action={
+        <Link
+          to="/teacher/exams"
+          className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white"
+        >
+          <ArrowLeft className="w-4 h-4" aria-hidden="true" />
+          <span>Quay lại</span>
+        </Link>
+      }
+    >
+      <form onSubmit={handleSubmit} className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        {/* Left: Exam Configuration */}
+        <div className="lg:col-span-5 p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
+          <h2 className="text-base font-bold">Cấu hình đề thi</h2>
+
+          {error && (
+            <div role="alert" className="p-3 rounded-lg bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 text-sm text-red-700 dark:text-red-300">
+              {error}
+            </div>
+          )}
+
+          {/* Exam Format Selector: QUIZ vs ESSAY */}
+          <div className="space-y-1.5">
+            <span className="block text-xs font-semibold">Định dạng bài thi</span>
+            <div className="grid grid-cols-2 gap-1.5 p-1 rounded-lg bg-slate-100 dark:bg-slate-800">
+              <button
+                type="button"
+                onClick={() => setExamFormat('QUIZ')}
+                className={`py-2 px-3 rounded-md text-xs font-semibold transition-colors ${
+                  examFormat === 'QUIZ'
+                    ? 'bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-400 shadow-sm'
+                    : 'text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                Trắc nghiệm &amp; Tương tác
+              </button>
+              <button
+                type="button"
+                onClick={() => setExamFormat('ESSAY')}
+                className={`py-2 px-3 rounded-md text-xs font-semibold transition-colors ${
+                  examFormat === 'ESSAY'
+                    ? 'bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-400 shadow-sm'
+                    : 'text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                Tự luận (Scan + AI/Giáo viên chấm)
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <label htmlFor="ex-title" className="block text-xs font-semibold mb-1.5">
+              Tên đề thi
+            </label>
+            <input
+              id="ex-title"
+              type="text"
+              required
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder={examFormat === 'ESSAY' ? 'VD: Kiểm tra Tự luận Giải tích 12' : 'VD: Kiểm tra 45 phút Giải tích'}
+              className="w-full px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+            />
+          </div>
+
+          <div>
+            <label htmlFor="ex-desc" className="block text-xs font-semibold mb-1.5">
+              Mô tả / Hướng dẫn (tùy chọn)
+            </label>
+            <textarea
+              id="ex-desc"
+              rows={2}
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              className="w-full px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label htmlFor="ex-subject" className="block text-xs font-semibold mb-1.5">
+                Môn học
+              </label>
+              <select
+                id="ex-subject"
+                value={subjectId}
+                onChange={(e) => setSubjectId(Number(e.target.value))}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+              >
+                {subjects.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label htmlFor="ex-class" className="block text-xs font-semibold mb-1.5">
+                Lớp chính (hoặc chung)
+              </label>
+              <select
+                id="ex-class"
+                value={classId}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setClassId(val);
+                  if (val && accessMode === 'PUBLIC') setAccessMode('CLASS_ONLY');
+                  if (!val && targetClassIds.length === 0 && accessMode === 'CLASS_ONLY') {
+                    setAccessMode('PUBLIC');
+                  }
+                }}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+              >
+                <option value="">Không giới hạn lớp</option>
+                {classes.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name} ({c.code})
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {/* Multi-class assignment */}
+          {classes.length > 1 && (
+            <div className="space-y-1.5">
+              <span className="block text-xs font-semibold">Giao đồng thời cho nhiều lớp (tùy chọn)</span>
+              <div className="flex flex-wrap gap-2">
+                {classes.map((c) => {
+                  const checked = targetClassIds.includes(c.id) || Number(classId) === c.id;
+                  return (
+                    <label
+                      key={c.id}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs cursor-pointer ${
+                        checked
+                          ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/40 text-blue-800 dark:text-blue-200'
+                          : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleTargetClass(c.id)}
+                        className="accent-blue-700"
+                      />
+                      <span>{c.name}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <div>
+            <label htmlFor="ex-access-mode" className="block text-xs font-semibold mb-1.5">
+              Quyền truy cập link chia sẻ
+            </label>
+            <select
+              id="ex-access-mode"
+              value={accessMode}
+              onChange={(e) => setAccessMode(e.target.value as ExamAccessMode)}
+              className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+            >
+              <option value="PUBLIC">Công khai (Khách nhập Họ tên + Lớp không cần tài khoản)</option>
+              <option value="LOGIN_REQUIRED">Yêu cầu đăng nhập tài khoản OnThi247</option>
+              {(classId || targetClassIds.length > 0) && (
+                <option value="CLASS_ONLY">Chỉ học sinh trong lớp đã chọn</option>
+              )}
+            </select>
+          </div>
+
+          {examFormat === 'QUIZ' && (
+            <div className="space-y-2.5">
+              <span className="block text-xs font-semibold">Chế độ làm bài</span>
+              <div className="grid grid-cols-3 gap-1.5 p-1 rounded-lg bg-slate-100 dark:bg-slate-800">
+                {(
+                  [
+                    ['EXAM', 'Chỉ Thi'],
+                    ['PRACTICE', 'Luyện tập'],
+                    ['BOTH', 'Cả hai'],
+                  ] as const
+                ).map(([modeVal, label]) => (
+                  <button
+                    key={modeVal}
+                    type="button"
+                    onClick={() => setExamMode(modeVal)}
+                    className={`py-2 px-2.5 rounded-md text-xs font-semibold transition-colors ${
+                      examMode === modeVal
+                        ? 'bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-400 shadow-sm'
+                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                {examMode === 'PRACTICE'
+                  ? 'Không giới hạn thời gian và số lần ôn. Học sinh trả lời đúng mới được qua câu tiếp theo.'
+                  : examMode === 'BOTH'
+                    ? 'Học sinh được tự chọn chế độ Thi tính giờ hoặc Luyện tập ghi nhớ kiến thức khi vào đề.'
+                    : 'Chế độ thi truyền thống: đếm ngược thời gian và giới hạn số lượt làm.'}
+              </p>
+            </div>
+          )}
+
+          {examFormat === 'QUIZ' && examMode !== 'EXAM' && (
+            <div className="p-4 rounded-xl bg-emerald-50/60 dark:bg-emerald-950/25 border border-emerald-200 dark:border-emerald-900/60 space-y-3">
+              <p className="text-xs font-bold text-emerald-900 dark:text-emerald-200">
+                Cấu hình chế độ Luyện tập
+              </p>
+
+              <div className="space-y-2 text-xs">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={practiceConfig.excludeWrongOptionAfterFail}
+                    onChange={(e) =>
+                      setPracticeConfig((prev) => ({
+                        ...prev,
+                        excludeWrongOptionAfterFail: e.target.checked,
+                      }))
+                    }
+                    className="w-4 h-4 accent-emerald-600"
+                  />
+                  <span>Khóa đáp án vừa chọn sai ở các lần thử sau</span>
+                </label>
+
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={practiceConfig.showExplanationAfterCorrect}
+                    onChange={(e) =>
+                      setPracticeConfig((prev) => ({
+                        ...prev,
+                        showExplanationAfterCorrect: e.target.checked,
+                      }))
+                    }
+                    className="w-4 h-4 accent-emerald-600"
+                  />
+                  <span>Hiển thị giải thích ngay khi trả lời đúng</span>
+                </label>
+
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={practiceConfig.shuffleOnRetryRound}
+                    onChange={(e) =>
+                      setPracticeConfig((prev) => ({
+                        ...prev,
+                        shuffleOnRetryRound: e.target.checked,
+                      }))
+                    }
+                    className="w-4 h-4 accent-emerald-600"
+                  />
+                  <span>Xáo trộn thứ tự khi luyện lại câu sai</span>
+                </label>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3 pt-1">
+                <div>
+                  <label htmlFor="prac-hint-fails" className="block text-[11px] font-semibold mb-1">
+                    Hiện gợi ý sau N lần sai (0 = tắt)
+                  </label>
+                  <input
+                    id="prac-hint-fails"
+                    type="number"
+                    min={0}
+                    max={20}
+                    value={practiceConfig.showHintAfterNFails}
+                    onChange={(e) =>
+                      setPracticeConfig((prev) => ({
+                        ...prev,
+                        showHintAfterNFails: Math.max(0, Number(e.target.value) || 0),
+                      }))
+                    }
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="prac-ans-fails" className="block text-[11px] font-semibold mb-1">
+                    Cho xem đáp án sau N lần sai (0 = tắt)
+                  </label>
+                  <input
+                    id="prac-ans-fails"
+                    type="number"
+                    min={0}
+                    max={20}
+                    value={practiceConfig.showAnswerAfterNFails}
+                    onChange={(e) =>
+                      setPracticeConfig((prev) => ({
+                        ...prev,
+                        showAnswerAfterNFails: Math.max(0, Number(e.target.value) || 0),
+                      }))
+                    }
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono"
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+
+          {(examFormat === 'ESSAY' || examMode !== 'PRACTICE') && (
+            <>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="ex-duration" className="block text-xs font-semibold mb-1.5">
+                    Thời gian thi (phút)
+                  </label>
+                  <input
+                    id="ex-duration"
+                    type="number"
+                    min={1}
+                    max={300}
+                    required
+                    value={duration}
+                    onChange={(e) => setDuration(Number(e.target.value))}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm font-mono"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="ex-attempts" className="block text-xs font-semibold mb-1.5">
+                    Số lượt thi tối đa
+                  </label>
+                  <input
+                    id="ex-attempts"
+                    type="number"
+                    min={1}
+                    max={50}
+                    required
+                    value={maxAttempts}
+                    onChange={(e) => setMaxAttempts(Number(e.target.value))}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm font-mono"
+                  />
+                </div>
+              </div>
+
+              {examFormat === 'QUIZ' && (
+                <div>
+                  <label htmlFor="ex-result-mode" className="block text-xs font-semibold mb-1.5">
+                    Chế độ xem đáp án bài thi
+                  </label>
+                  <select
+                    id="ex-result-mode"
+                    value={showResultMode}
+                    onChange={(e) => setShowResultMode(e.target.value as typeof showResultMode)}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+                  >
+                    <option value="IMMEDIATE">Xem đáp án ngay sau khi nộp</option>
+                    <option value="AFTER_CLOSE">Chỉ xem sau khi đề thi đóng</option>
+                    <option value="MANUAL">Giáo viên mở đáp án thủ công</option>
+                  </select>
+                </div>
+              )}
+            </>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label htmlFor="ex-open" className="block text-xs font-semibold mb-1.5">
+                Thời gian mở đề (tùy chọn)
+              </label>
+              <input
+                id="ex-open"
+                type="datetime-local"
+                value={openAt}
+                onChange={(e) => setOpenAt(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
+              />
+            </div>
+            <div>
+              <label htmlFor="ex-close" className="block text-xs font-semibold mb-1.5">
+                Thời gian đóng đề (tùy chọn)
+              </label>
+              <input
+                id="ex-close"
+                type="datetime-local"
+                value={closeAt}
+                onChange={(e) => setCloseAt(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
+              />
+            </div>
+          </div>
+
+          {examFormat === 'QUIZ' && (
+            <>
+              <div>
+                <label htmlFor="ex-shuffle-mode" className="block text-xs font-semibold mb-1.5">
+                  Chiến lược trộn đề thi
+                </label>
+                <select
+                  id="ex-shuffle-mode"
+                  value={shuffleMode}
+                  onChange={(e) => setShuffleMode(e.target.value as ShuffleMode)}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+                >
+                  <option value="FULL">Trộn toàn bộ câu hỏi</option>
+                  <option value="PARTIAL_BY_SECTION">Trộn theo từng phần / chuyên đề</option>
+                  <option value="GROUP">Trộn giữ nguyên cụm bài đọc</option>
+                  <option value="FIXED_VARIANTS">Dùng bộ mã đề cố định (101, 102...)</option>
+                </select>
+              </div>
+
+              <div className="space-y-2 pt-1">
+                <label className="flex items-center gap-2.5 text-sm cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={shuffleQuestions}
+                    onChange={(e) => setShuffleQuestions(e.target.checked)}
+                    className="w-4 h-4 accent-blue-700"
+                  />
+                  <span>Trộn thứ tự câu hỏi cho mỗi học sinh</span>
+                </label>
+                <label className="flex items-center gap-2.5 text-sm cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={shuffleOptions}
+                    onChange={(e) => setShuffleOptions(e.target.checked)}
+                    className="w-4 h-4 accent-blue-700"
+                  />
+                  <span>Trộn thứ tự phương án A, B, C, D</span>
+                </label>
+                <label className="flex items-center gap-2.5 text-sm cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={showLeaderboard}
+                    onChange={(e) => setShowLeaderboard(e.target.checked)}
+                    className="w-4 h-4 accent-blue-700"
+                  />
+                  <span>Hiển thị bảng xếp hạng cho học sinh</span>
+                </label>
+              </div>
+
+              {/* Proctoring & Password Gate (Module F) */}
+              <div className="p-4 rounded-xl bg-amber-50/70 dark:bg-amber-950/25 border border-amber-200 dark:border-amber-900/60 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <ShieldCheck className="w-4 h-4 text-amber-700 dark:text-amber-400" aria-hidden="true" />
+                    <span className="text-xs font-bold text-amber-950 dark:text-amber-200">
+                      Giám sát thi &amp; Mật khẩu phòng thi
+                    </span>
+                  </div>
+                </div>
+
+                <div>
+                  <label htmlFor="ex-password" className="block text-[11px] font-semibold mb-1">
+                    Mật khẩu vào thi (bỏ trống nếu không khóa)
+                  </label>
+                  <input
+                    id="ex-password"
+                    type="text"
+                    value={examPassword}
+                    onChange={(e) => setExamPassword(e.target.value)}
+                    placeholder="VD: 247PRO"
+                    className="w-full px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono"
+                  />
+                </div>
+
+                <label className="flex items-center gap-2 text-xs font-semibold cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={proctoringEnabled}
+                    onChange={(e) => setProctoringEnabled(e.target.checked)}
+                    className="w-4 h-4 accent-amber-700"
+                  />
+                  <span>Bật giám sát chống gian lận tự động</span>
+                </label>
+
+                {proctoringEnabled && (
+                  <div className="space-y-2.5 pt-1 border-t border-amber-200/70 dark:border-amber-900/60 text-xs">
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={proctoringConfig.requireCamera}
+                        onChange={(e) =>
+                          setProctoringConfig((p) => ({ ...p, requireCamera: e.target.checked }))
+                        }
+                        className="accent-amber-700"
+                      />
+                      <span>Yêu cầu bật Camera &amp; chụp ảnh định kỳ</span>
+                    </label>
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={proctoringConfig.lockFullscreen}
+                        onChange={(e) =>
+                          setProctoringConfig((p) => ({ ...p, lockFullscreen: e.target.checked }))
+                        }
+                        className="accent-amber-700"
+                      />
+                      <span>Khóa toàn màn hình (Fullscreen)</span>
+                    </label>
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={proctoringConfig.detectTabSwitch}
+                        onChange={(e) =>
+                          setProctoringConfig((p) => ({ ...p, detectTabSwitch: e.target.checked }))
+                        }
+                        className="accent-amber-700"
+                      />
+                      <span>Phát hiện chuyển tab / thu nhỏ cửa sổ</span>
+                    </label>
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={proctoringConfig.blockCopyPaste}
+                        onChange={(e) =>
+                          setProctoringConfig((p) => ({ ...p, blockCopyPaste: e.target.checked }))
+                        }
+                        className="accent-amber-700"
+                      />
+                      <span>Chặn bôi đen, copy/paste &amp; chuột phải</span>
+                    </label>
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={proctoringConfig.singleDeviceLock}
+                        onChange={(e) =>
+                          setProctoringConfig((p) => ({ ...p, singleDeviceLock: e.target.checked }))
+                        }
+                        className="accent-amber-700"
+                      />
+                      <span>Giới hạn 1 thiết bị / 1 phiên làm bài</span>
+                    </label>
+
+                    <div className="grid grid-cols-2 gap-2 pt-1">
+                      <div>
+                        <label htmlFor="proc-action" className="block text-[11px] font-semibold mb-1">
+                          Xử lý khi vi phạm
+                        </label>
+                        <select
+                          id="proc-action"
+                          value={proctoringConfig.violationAction}
+                          onChange={(e) =>
+                            setProctoringConfig((p) => ({
+                              ...p,
+                              violationAction: e.target.value as ProctoringConfig['violationAction'],
+                            }))
+                          }
+                          className="w-full px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                        >
+                          <option value="LOG_ONLY">Chỉ ghi log</option>
+                          <option value="WARN">Cảnh báo thí sinh</option>
+                          <option value="AUTO_SUBMIT">Tự nộp bài khi vượt ngưỡng</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label htmlFor="proc-maxv" className="block text-[11px] font-semibold mb-1">
+                          Ngưỡng tự nộp (lần)
+                        </label>
+                        <input
+                          id="proc-maxv"
+                          type="number"
+                          min={1}
+                          max={20}
+                          value={proctoringConfig.maxViolationsBeforeSubmit}
+                          onChange={(e) =>
+                            setProctoringConfig((p) => ({
+                              ...p,
+                              maxViolationsBeforeSubmit: Math.max(1, Number(e.target.value) || 3),
+                            }))
+                          }
+                          className="w-full px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Configurable BGD 2025 True/False Group Scoring Table */}
+              <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2">
+                <p className="text-xs font-semibold">
+                  Thang điểm câu Đúng/Sai nhiều ý (mặc định Bộ GD&amp;ĐT 2025)
+                </p>
+                <div className="grid grid-cols-4 gap-2">
+                  {(['1', '2', '3', '4'] as const).map((k) => (
+                    <div key={k}>
+                      <label htmlFor={`tf-score-${k}`} className="block text-[11px] text-slate-500 mb-0.5">
+                        Đúng {k} ý
+                      </label>
+                      <input
+                        id={`tf-score-${k}`}
+                        type="number"
+                        step="0.05"
+                        min={0}
+                        max={10}
+                        value={tfTable[k]}
+                        onChange={(e) =>
+                          setTfTable((prev) => ({ ...prev, [k]: Number(e.target.value) || 0 }))
+                        }
+                        className="w-full px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono"
+                      />
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </>
+          )}
+
+          {/* Community Library & Org Approval */}
+          <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2.5 text-xs">
+            <label className="flex items-center gap-2 font-semibold cursor-pointer">
+              <input
+                type="checkbox"
+                checked={isPublicLibrary}
+                onChange={(e) => setIsPublicLibrary(e.target.checked)}
+                className="w-4 h-4 accent-blue-700"
+              />
+              <span>Chia sẻ đề thi vào Thư viện cộng đồng</span>
+            </label>
+
+            {isPublicLibrary && (
+              <div className="grid grid-cols-3 gap-2">
+                <input
+                  type="text"
+                  value={gradeLevel}
+                  onChange={(e) => setGradeLevel(e.target.value)}
+                  placeholder="Khối lớp"
+                  className="px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                />
+                <input
+                  type="text"
+                  value={schoolYear}
+                  onChange={(e) => setSchoolYear(e.target.value)}
+                  placeholder="Năm học"
+                  className="px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                />
+                <input
+                  type="text"
+                  value={textbookPublisher}
+                  onChange={(e) => setTextbookPublisher(e.target.value)}
+                  placeholder="Bộ sách"
+                  className="px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                />
+              </div>
+            )}
+
+            {orgInfo && (
+              <label className="flex items-center gap-2 font-semibold cursor-pointer pt-1 border-t border-slate-200 dark:border-slate-800">
+                <input
+                  type="checkbox"
+                  checked={submitForApproval}
+                  onChange={(e) => setSubmitForApproval(e.target.checked)}
+                  className="w-4 h-4 accent-blue-700"
+                />
+                <span>Gửi Tổ bộ môn ({orgInfo.name}) duyệt đề trước khi phát hành</span>
+              </label>
+            )}
+          </div>
+
+          <button
+            type="submit"
+            disabled={saving}
+            className="w-full py-2.5 px-4 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-sm font-semibold disabled:opacity-60"
+          >
+            {saving ? 'Đang xuất bản đề thi...' : 'Tạo & Giao đề thi'}
+          </button>
+        </div>
+
+        {/* Right: ESSAY Builder OR QUIZ Question Selection */}
+        {examFormat === 'ESSAY' ? (
+          <div className="lg:col-span-7 p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-5">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-bold">Nội dung đề thi Tự luận &amp; Biểu điểm chấm</h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Học sinh chụp hoặc tải lên ảnh bài viết tay nhiều trang; giáo viên và AI chấm theo biểu điểm bên dưới.
+                </p>
+              </div>
+              <div className="w-28">
+                <label htmlFor="essay-max-score" className="block text-[11px] font-semibold mb-1">
+                  Thang điểm tối đa
+                </label>
+                <input
+                  id="essay-max-score"
+                  type="number"
+                  min={1}
+                  max={100}
+                  step="0.5"
+                  value={essayMaxScore}
+                  onChange={(e) => setEssayMaxScore(Number(e.target.value) || 10)}
+                  className="w-full px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm font-mono font-bold"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="essay-prompt" className="block text-xs font-semibold mb-1.5">
+                Đề bài tự luận <span className="text-red-600">*</span>
+              </label>
+              <textarea
+                id="essay-prompt"
+                rows={5}
+                required
+                value={essayPrompt}
+                onChange={(e) => setEssayPrompt(e.target.value)}
+                placeholder="Nhập câu hỏi tự luận, bài toán chứng minh hoặc yêu cầu viết luận..."
+                className="w-full px-3.5 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm leading-relaxed"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="essay-sample" className="block text-xs font-semibold mb-1.5">
+                Đáp án mẫu / Hướng dẫn chấm cho AI &amp; Giáo viên (tùy chọn)
+              </label>
+              <textarea
+                id="essay-sample"
+                rows={4}
+                value={essaySampleAnswer}
+                onChange={(e) => setEssaySampleAnswer(e.target.value)}
+                placeholder="Nhập lời giải chuẩn, các ý bắt buộc phải có..."
+                className="w-full px-3.5 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm leading-relaxed"
+              />
+            </div>
+
+            <div className="space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold">Tiêu chí chấm điểm (Rubric)</span>
+                <button
+                  type="button"
+                  onClick={addRubricRow}
+                  className="inline-flex items-center gap-1 text-xs font-semibold text-blue-700 dark:text-blue-400 hover:underline"
+                >
+                  <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Thêm tiêu chí</span>
+                </button>
+              </div>
+              <div className="space-y-2.5">
+                {essayRubric.map((crit, idx) => (
+                  <div
+                    key={crit.id}
+                    className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2"
+                  >
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-mono font-bold text-slate-500">#{idx + 1}</span>
+                      <input
+                        type="text"
+                        value={crit.title}
+                        onChange={(e) =>
+                          setEssayRubric((prev) =>
+                            prev.map((c) => (c.id === crit.id ? { ...c, title: e.target.value } : c)),
+                          )
+                        }
+                        placeholder="Tên tiêu chí (VD: Lập luận & công thức)"
+                        className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium"
+                      />
+                      <input
+                        type="number"
+                        step="0.25"
+                        min={0.25}
+                        max={100}
+                        value={crit.maxPoints}
+                        onChange={(e) =>
+                          setEssayRubric((prev) =>
+                            prev.map((c) =>
+                              c.id === crit.id ? { ...c, maxPoints: Number(e.target.value) || 0 } : c,
+                            ),
+                          )
+                        }
+                        aria-label={`Điểm tối đa tiêu chí ${idx + 1}`}
+                        className="w-20 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono"
+                      />
+                      <span className="text-xs text-slate-500">đ</span>
+                      {essayRubric.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setEssayRubric((prev) => prev.filter((c) => c.id !== crit.id))
+                          }
+                          aria-label={`Xóa tiêu chí ${idx + 1}`}
+                          className="p-1.5 text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 rounded-lg"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      type="text"
+                      value={crit.description}
+                      onChange={(e) =>
+                        setEssayRubric((prev) =>
+                          prev.map((c) =>
+                            c.id === crit.id ? { ...c, description: e.target.value } : c,
+                          ),
+                        )
+                      }
+                      placeholder="Mô tả chi tiết mức đạt điểm..."
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs"
+                    />
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="lg:col-span-7 p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <h2 className="text-base font-bold">Chọn câu hỏi vào đề</h2>
+              <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg self-start">
+                <button
+                  type="button"
+                  onClick={() => setPickMode('MANUAL')}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md ${
+                    pickMode === 'MANUAL'
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                      : 'text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  Chọn thủ công ({selectedIds.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPickMode('AUTO')}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md ${
+                    pickMode === 'AUTO'
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                      : 'text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  Bốc ngẫu nhiên
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPickMode('AI_FILE')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md ${
+                    pickMode === 'AI_FILE'
+                      ? 'bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-400 shadow-sm'
+                      : 'text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Tải file (AI){aiSelectedCount > 0 ? ` (${aiSelectedCount})` : ''}</span>
+                </button>
+              </div>
+            </div>
+
+            {shuffleMode === 'GROUP' && (
+              <div className="p-4 rounded-xl bg-blue-50/50 dark:bg-blue-950/20 border border-blue-200 dark:border-blue-900 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-blue-900 dark:text-blue-200">
+                    Cụm câu hỏi theo đoạn văn / bài đọc
+                  </span>
+                  <button
+                    type="button"
+                    onClick={addQuestionGroup}
+                    className="inline-flex items-center gap-1 text-xs font-semibold text-blue-700 dark:text-blue-400 hover:underline"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Thêm cụm bài đọc</span>
+                  </button>
+                </div>
+                {questionGroups.map((grp, gIdx) => (
+                  <div key={gIdx} className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <input
+                      type="text"
+                      value={grp.title}
+                      onChange={(e) =>
+                        setQuestionGroups((prev) =>
+                          prev.map((item, idx) => (idx === gIdx ? { ...item, title: e.target.value } : item)),
+                        )
+                      }
+                      placeholder="Tên cụm câu hỏi"
+                      className="px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                    />
+                    <input
+                      type="text"
+                      value={grp.context}
+                      onChange={(e) =>
+                        setQuestionGroups((prev) =>
+                          prev.map((item, idx) => (idx === gIdx ? { ...item, context: e.target.value } : item)),
+                        )
+                      }
+                      placeholder="Đoạn ngữ liệu / Đề bài chung..."
+                      className="sm:col-span-2 px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                    />
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className={pickMode === 'AI_FILE' ? 'block' : 'hidden'}>
+              <ExamAiFilePanel
+                ref={aiPanelRef}
+                subjectId={subjectId}
+                subjectName={subjects.find((s) => s.id === subjectId)?.name ?? ''}
+                onSavedToBank={handleSavedAiToBank}
+                onSelectedCountChange={setAiSelectedCount}
+              />
+            </div>
+
+            {pickMode === 'AUTO' && (
+              <div className="p-5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-4">
+                <p className="text-sm text-slate-600 dark:text-slate-400">
+                  Hệ thống sẽ tự động lấy ngẫu nhiên câu hỏi từ ngân hàng môn đã chọn (hiện có{' '}
+                  <strong className="font-mono">{bankQuestions.length}</strong> câu).
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label htmlFor="auto-count" className="block text-xs font-semibold mb-1.5">
+                      Số câu cần lấy
+                    </label>
+                    <input
+                      id="auto-count"
+                      type="number"
+                      min={1}
+                      max={Math.max(1, bankQuestions.length)}
+                      value={autoCount}
+                      onChange={(e) => setAutoCount(Number(e.target.value))}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="auto-diff" className="block text-xs font-semibold mb-1.5">
+                      Mức độ khó
+                    </label>
+                    <select
+                      id="auto-diff"
+                      value={autoDifficulty}
+                      onChange={(e) => setAutoDifficulty(e.target.value as typeof autoDifficulty)}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                    >
+                      <option value="ALL">Tất cả độ khó</option>
+                      <option value="EASY">Dễ</option>
+                      <option value="MEDIUM">Trung bình</option>
+                      <option value="HARD">Khó</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {pickMode === 'MANUAL' &&
+              (bankQuestions.length === 0 ? (
+                <div className="p-6 text-center text-sm text-slate-500 space-y-2">
+                  <p>Môn học này chưa có câu hỏi nào trong ngân hàng.</p>
+                  <div className="flex items-center justify-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => setPickMode('AI_FILE')}
+                      className="text-blue-700 dark:text-blue-400 font-semibold hover:underline"
+                    >
+                      Tải file Word/PDF tạo bằng AI
+                    </button>
+                    <span aria-hidden="true">·</span>
+                    <Link to="/teacher/questions/new" className="text-blue-700 dark:text-blue-400 font-semibold hover:underline">
+                      Tạo câu hỏi thủ công
+                    </Link>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-2.5 max-h-[540px] overflow-y-auto pr-1">
+                  {bankQuestions.map((q) => {
+                    const checked = selectedIds.includes(q.id);
+                    return (
+                      <div
+                        key={q.id}
+                        className={`p-3.5 rounded-lg border transition-colors space-y-2 ${
+                          checked
+                            ? 'border-blue-600 bg-blue-50/60 dark:bg-blue-950/30'
+                            : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                        }`}
+                      >
+                        <label className="flex items-start gap-3 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleSelectQuestion(q.id)}
+                            className="mt-1 w-4 h-4 accent-blue-700 shrink-0"
+                          />
+                          <div className="min-w-0 space-y-1 flex-1">
+                            <p className="text-xs text-slate-500 dark:text-slate-400">
+                              #{q.id} · {formatQuestionType(q.type)} · {formatDifficulty(q.difficulty)}{' '}
+                              {q.chapter ? `· ${q.chapter}` : ''}
+                            </p>
+                            <div className="text-sm font-medium">
+                              <MathText text={q.content} />
+                            </div>
+                          </div>
+                        </label>
+
+                        {checked && (shuffleMode === 'PARTIAL_BY_SECTION' || shuffleMode === 'GROUP') && (
+                          <div className="pl-7 flex flex-wrap items-center gap-2">
+                            {shuffleMode === 'PARTIAL_BY_SECTION' && (
+                              <input
+                                type="text"
+                                value={questionSections[q.id] ?? ''}
+                                onChange={(e) =>
+                                  setQuestionSections((prev) => ({ ...prev, [q.id]: e.target.value }))
+                                }
+                                placeholder="Tên phần (VD: Phần I)"
+                                className="px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                              />
+                            )}
+                            {shuffleMode === 'GROUP' && questionGroups.length > 0 && (
+                              <select
+                                value={questionGroupMap[q.id] ?? -1}
+                                onChange={(e) =>
+                                  setQuestionGroupMap((prev) => ({
+                                    ...prev,
+                                    [q.id]: Number(e.target.value),
+                                  }))
+                                }
+                                className="px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                              >
+                                <option value={-1}>Không thuộc cụm đọc</option>
+                                {questionGroups.map((g, gIdx) => (
+                                  <option key={gIdx} value={gIdx}>
+                                    {g.title || `Cụm #${gIdx + 1}`}
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              ))}
+          </div>
+        )}
+      </form>
+    </AppShell>
+  );
+}

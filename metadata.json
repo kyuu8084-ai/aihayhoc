@@ -1,0 +1,6 @@
+{
+  "name": "OnThi247",
+  "description": "Nền tảng học tập, ngân hàng câu hỏi và ôn thi trắc nghiệm trực tuyến dành cho giáo viên và học sinh.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
