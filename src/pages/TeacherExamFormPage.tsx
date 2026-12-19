@@ -1,12 +1,31 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { AlertTriangle, ArrowLeft, Plus, Share2, ShieldCheck, Sparkles, Trash2 } from 'lucide-react';
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowLeft,
+  ArrowUp,
+  CheckCircle2,
+  Layers,
+  Plus,
+  Share2,
+  ShieldCheck,
+  Shuffle,
+  Sparkles,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { AppShell } from '../components/AppShell';
-import { ExamAiFilePanel, type ExamAiFilePanelHandle } from '../components/ExamAiFilePanel';
+import {
+  ExamAiFilePanel,
+  type ExamAiFilePanelHandle,
+  type ExtractedQuestionGroup,
+} from '../components/ExamAiFilePanel';
 import { MathText } from '../components/MathText';
 import { formatDifficulty, formatQuestionType } from '../components/Labels';
 import { useAuthStore } from '../stores/authStore';
 import {
+  buildShuffledExamOrder,
   DEFAULT_PRACTICE_CONFIG,
   DEFAULT_PROCTORING_CONFIG,
   DEFAULT_TRUE_FALSE_SCORING_TABLE,
@@ -56,6 +75,45 @@ function toDatetimeLocalValue(iso: string | null | undefined): string {
   if (Number.isNaN(d.getTime())) return '';
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function mergeExtractedGroups(
+  baseGroups: { title: string; context: string }[],
+  baseGroupMap: Record<number, number>,
+  extracted: ExtractedQuestionGroup[],
+): {
+  nextGroups: { title: string; context: string }[];
+  nextGroupMap: Record<number, number>;
+  addedGroupCount: number;
+} {
+  const nextGroups = baseGroups.map((g) => ({ ...g }));
+  const nextGroupMap: Record<number, number> = { ...baseGroupMap };
+  let addedGroupCount = 0;
+
+  for (const grp of extracted) {
+    const cleanTitle = (grp.title ?? '').replace(/\s+/g, ' ').trim();
+    const cleanContext = (grp.context ?? '').trim();
+    if (!cleanTitle && !cleanContext) continue;
+    const resolvedTitle = cleanTitle || 'Nhóm câu hỏi chung ngữ liệu';
+    const normTitle = resolvedTitle.toLowerCase();
+
+    let targetIdx = nextGroups.findIndex((g) => g.title.trim().toLowerCase() === normTitle);
+    if (targetIdx === -1) {
+      targetIdx = nextGroups.length;
+      nextGroups.push({ title: resolvedTitle, context: cleanContext });
+      addedGroupCount += 1;
+    } else if (!nextGroups[targetIdx].context.trim() && cleanContext) {
+      nextGroups[targetIdx] = { ...nextGroups[targetIdx], context: cleanContext };
+    }
+
+    for (const qId of grp.questionIds ?? []) {
+      if (Number.isFinite(qId)) {
+        nextGroupMap[qId] = targetIdx;
+      }
+    }
+  }
+
+  return { nextGroups, nextGroupMap, addedGroupCount };
 }
 
 export function TeacherExamFormPage() {
@@ -134,6 +192,7 @@ export function TeacherExamFormPage() {
   const [loadingExam, setLoadingExam] = useState(isEdit);
   const [loadError, setLoadError] = useState('');
   const [error, setError] = useState('');
+  const [shuffleNotice, setShuffleNotice] = useState('');
 
   // Edit-only metadata
   const [hasPassword, setHasPassword] = useState(false);
@@ -285,10 +344,35 @@ export function TeacherExamFormPage() {
     void fetchBankQuestions(subjectId, false);
   }, [fetchBankQuestions, subjectId]);
 
+  const questionGroupsRef = useRef(questionGroups);
+  useEffect(() => {
+    questionGroupsRef.current = questionGroups;
+  }, [questionGroups]);
+
   const handleSavedAiToBank = useCallback(
-    (questionIdsInBank: number[]) => {
+    (questionIdsInBank: number[], extractedGroups?: ExtractedQuestionGroup[]) => {
       if (questionIdsInBank.length > 0) {
         setSelectedIds((prev) => Array.from(new Set([...prev, ...questionIdsInBank])));
+      }
+      if (extractedGroups && extractedGroups.length > 0) {
+        const baseGroups = questionGroupsRef.current;
+        const { nextGroups, addedGroupCount } = mergeExtractedGroups(
+          baseGroups,
+          {},
+          extractedGroups,
+        );
+        questionGroupsRef.current = nextGroups;
+        setQuestionGroups(nextGroups);
+        setQuestionGroupMap((prevMap) => {
+          const mergedMap = mergeExtractedGroups(baseGroups, prevMap, extractedGroups);
+          return mergedMap.nextGroupMap;
+        });
+        setShuffleMode((prev) => (prev === 'FULL' ? 'GROUP' : prev));
+        if (addedGroupCount > 0 || extractedGroups.length > 0) {
+          setShuffleNotice(
+            `Đã tự động nhận diện ${extractedGroups.length} nhóm câu hỏi chung ngữ liệu từ tệp và bật chế độ giữ nguyên cụm khi đảo đề.`,
+          );
+        }
       }
       if (subjectId) {
         void fetchBankQuestions(subjectId, false);
@@ -319,8 +403,70 @@ export function TeacherExamFormPage() {
   const addQuestionGroup = () => {
     setQuestionGroups((prev) => [
       ...prev,
-      { title: `Nhóm đọc hiểu #${prev.length + 1}`, context: '' },
+      { title: `Nhóm câu hỏi #${prev.length + 1}`, context: '' },
     ]);
+  };
+
+  const removeQuestionGroup = (removeIdx: number) => {
+    setQuestionGroups((prev) => prev.filter((_, idx) => idx !== removeIdx));
+    setQuestionGroupMap((prev) => {
+      const next: Record<number, number> = {};
+      for (const [qIdStr, gIdx] of Object.entries(prev)) {
+        if (gIdx === removeIdx) continue;
+        next[Number(qIdStr)] = gIdx > removeIdx ? gIdx - 1 : gIdx;
+      }
+      return next;
+    });
+  };
+
+  const handleShuffleSelectedQuestions = () => {
+    if (selectedIds.length < 2) {
+      setShuffleNotice('Cần ít nhất 2 câu hỏi trong đề để đảo thứ tự.');
+      return;
+    }
+    const effectiveMode: ShuffleMode =
+      shuffleMode === 'FIXED_VARIANTS'
+        ? questionGroups.length > 0
+          ? 'GROUP'
+          : 'FULL'
+        : shuffleMode === 'FULL' && questionGroups.length > 0 && Object.keys(questionGroupMap).length > 0
+          ? 'GROUP'
+          : shuffleMode;
+
+    const items = selectedIds.map((qId, idx) => ({
+      questionId: qId,
+      order: idx,
+      section: questionSections[qId] ?? null,
+      groupId:
+        questionGroupMap[qId] !== undefined && questionGroups[questionGroupMap[qId]]
+          ? questionGroupMap[qId]
+          : null,
+    }));
+
+    const shuffled = buildShuffledExamOrder(items, {
+      shuffleQuestions: true,
+      shuffleMode: effectiveMode,
+    });
+    setSelectedIds(shuffled);
+    const modeDesc =
+      effectiveMode === 'GROUP'
+        ? 'giữ nguyên cụm câu hỏi nhóm'
+        : effectiveMode === 'PARTIAL_BY_SECTION'
+          ? 'giữ nguyên từng phần / chuyên đề'
+          : 'trộn toàn bộ câu hỏi';
+    setShuffleNotice(`Đã đảo thứ tự ${shuffled.length} câu hỏi (${modeDesc}).`);
+  };
+
+  const moveSelectedQuestion = (idx: number, delta: -1 | 1) => {
+    setSelectedIds((prev) => {
+      const targetIdx = idx + delta;
+      if (targetIdx < 0 || targetIdx >= prev.length) return prev;
+      const next = [...prev];
+      const temp = next[idx];
+      next[idx] = next[targetIdx];
+      next[targetIdx] = temp;
+      return next;
+    });
   };
 
   const handleSubmit = async (e: FormEvent) => {
@@ -329,6 +475,9 @@ export function TeacherExamFormPage() {
     setSaving(true);
     try {
       let finalQuestionIds = [...selectedIds];
+      let effectiveGroups = [...questionGroups];
+      let effectiveGroupMap: Record<number, number> = { ...questionGroupMap };
+      let effectiveShuffleMode: ShuffleMode = shuffleMode;
 
       if (examFormat === 'ESSAY') {
         if (!essayPrompt.trim()) {
@@ -341,8 +490,16 @@ export function TeacherExamFormPage() {
 
         const aiCount = aiPanelRef.current?.getSelectedCount() ?? 0;
         if (aiCount > 0 && aiPanelRef.current) {
-          const aiBankIds = await aiPanelRef.current.ensureSavedQuestionIds();
-          finalQuestionIds = Array.from(new Set([...finalQuestionIds, ...aiBankIds]));
+          const aiResult = await aiPanelRef.current.ensureSavedQuestionIds();
+          finalQuestionIds = Array.from(new Set([...finalQuestionIds, ...aiResult.questionIds]));
+          if (aiResult.groups.length > 0) {
+            const merged = mergeExtractedGroups(effectiveGroups, effectiveGroupMap, aiResult.groups);
+            effectiveGroups = merged.nextGroups;
+            effectiveGroupMap = merged.nextGroupMap;
+            if (effectiveShuffleMode === 'FULL') {
+              effectiveShuffleMode = 'GROUP';
+            }
+          }
         }
 
         if (finalQuestionIds.length === 0) {
@@ -369,10 +526,19 @@ export function TeacherExamFormPage() {
           sectionPayload[qId] = sec.trim();
         }
       }
+      const validGroups: { title: string; context: string }[] = [];
+      const oldToNewGroupIdx = new Map<number, number>();
+      effectiveGroups.forEach((g, oldIdx) => {
+        if (g.title.trim().length > 0) {
+          oldToNewGroupIdx.set(oldIdx, validGroups.length);
+          validGroups.push({ title: g.title.trim(), context: g.context });
+        }
+      });
       const groupMapPayload: Record<string, number> = {};
-      for (const [qId, gIdx] of Object.entries(questionGroupMap)) {
-        if (gIdx >= 0 && questionGroups[gIdx] && (pickMode === 'AUTO' || selectedSet.has(Number(qId)))) {
-          groupMapPayload[qId] = gIdx;
+      for (const [qId, gIdx] of Object.entries(effectiveGroupMap)) {
+        const mappedIdx = oldToNewGroupIdx.get(gIdx);
+        if (mappedIdx !== undefined && (pickMode === 'AUTO' || selectedSet.has(Number(qId)))) {
+          groupMapPayload[qId] = mappedIdx;
         }
       }
 
@@ -414,9 +580,9 @@ export function TeacherExamFormPage() {
         practiceConfig,
         shuffleQuestions,
         shuffleOptions,
-        shuffleMode,
+        shuffleMode: effectiveShuffleMode,
         questionSections: Object.keys(sectionPayload).length > 0 ? sectionPayload : undefined,
-        questionGroups: questionGroups.filter((g) => g.title.trim().length > 0),
+        questionGroups: validGroups,
         questionGroupMap: Object.keys(groupMapPayload).length > 0 ? groupMapPayload : undefined,
         showResultMode,
         showLeaderboard,
@@ -907,9 +1073,9 @@ export function TeacherExamFormPage() {
 
           {examFormat === 'QUIZ' && (
             <>
-              <div>
-                <label htmlFor="ex-shuffle-mode" className="block text-xs font-semibold mb-1.5">
-                  Chiến lược trộn đề thi
+              <div className="space-y-1.5">
+                <label htmlFor="ex-shuffle-mode" className="block text-xs font-semibold">
+                  Chiến lược đảo / trộn đề thi
                 </label>
                 <select
                   id="ex-shuffle-mode"
@@ -919,9 +1085,18 @@ export function TeacherExamFormPage() {
                 >
                   <option value="FULL">Trộn toàn bộ câu hỏi</option>
                   <option value="PARTIAL_BY_SECTION">Trộn theo từng phần / chuyên đề</option>
-                  <option value="GROUP">Trộn giữ nguyên cụm bài đọc</option>
+                  <option value="GROUP">Trộn giữ nguyên cụm câu hỏi nhóm</option>
                   <option value="FIXED_VARIANTS">Dùng bộ mã đề cố định (101, 102...)</option>
                 </select>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {shuffleMode === 'GROUP'
+                    ? 'Các câu hỏi chung nhóm/ngữ liệu luôn đi liền nhau khi đảo đề.'
+                    : shuffleMode === 'PARTIAL_BY_SECTION'
+                      ? 'Chỉ đảo câu hỏi bên trong từng phần (VD: Phần I, Phần II).'
+                      : shuffleMode === 'FIXED_VARIANTS'
+                        ? 'Sinh sẵn các mã đề cố định (101, 102...) sau khi tạo đề.'
+                        : 'Đảo ngẫu nhiên thứ tự tất cả câu hỏi cho từng học sinh.'}
+                </p>
               </div>
 
               <div className="space-y-2 pt-1">
@@ -1400,47 +1575,118 @@ export function TeacherExamFormPage() {
               </div>
             </div>
 
-            {shuffleMode === 'GROUP' && (
-              <div className="p-4 rounded-xl bg-blue-50/50 dark:bg-blue-950/20 border border-blue-200 dark:border-blue-900 space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold text-blue-900 dark:text-blue-200">
-                    Cụm câu hỏi theo đoạn văn / bài đọc
-                  </span>
-                  <button
-                    type="button"
-                    onClick={addQuestionGroup}
-                    className="inline-flex items-center gap-1 text-xs font-semibold text-blue-700 dark:text-blue-400 hover:underline"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Thêm cụm bài đọc</span>
-                  </button>
-                </div>
-                {questionGroups.map((grp, gIdx) => (
-                  <div key={gIdx} className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                    <input
-                      type="text"
-                      value={grp.title}
-                      onChange={(e) =>
-                        setQuestionGroups((prev) =>
-                          prev.map((item, idx) => (idx === gIdx ? { ...item, title: e.target.value } : item)),
-                        )
-                      }
-                      placeholder="Tên cụm câu hỏi"
-                      className="px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
-                    />
-                    <input
-                      type="text"
-                      value={grp.context}
-                      onChange={(e) =>
-                        setQuestionGroups((prev) =>
-                          prev.map((item, idx) => (idx === gIdx ? { ...item, context: e.target.value } : item)),
-                        )
-                      }
-                      placeholder="Đoạn ngữ liệu / Đề bài chung..."
-                      className="sm:col-span-2 px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
-                    />
+            {pickMode !== 'AUTO' && (
+              <div className="p-3.5 rounded-xl bg-indigo-50/45 dark:bg-indigo-950/20 border border-indigo-200 dark:border-indigo-900 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <Layers className="w-4 h-4 text-indigo-700 dark:text-indigo-400 shrink-0" aria-hidden="true" />
+                    <span className="text-xs font-bold text-indigo-900 dark:text-indigo-200">
+                      Câu hỏi nhóm (chung ngữ liệu / đoạn văn)
+                      {questionGroups.length > 0 ? ` (${questionGroups.length})` : ''}
+                    </span>
                   </div>
-                ))}
+                  <div className="flex items-center gap-3">
+                    {shuffleMode !== 'GROUP' && questionGroups.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setShuffleMode('GROUP')}
+                        className="text-[11px] font-semibold text-indigo-700 dark:text-indigo-400 hover:underline"
+                      >
+                        Giữ nguyên cụm khi đảo đề
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={addQuestionGroup}
+                      className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-700 dark:text-indigo-400 hover:underline"
+                    >
+                      <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Thêm nhóm</span>
+                    </button>
+                  </div>
+                </div>
+
+                {questionGroups.length === 0 ? (
+                  <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                    Tải file Word/PDF qua AI sẽ tự động nhận diện các câu cùng nhóm, hoặc bấm <strong>Thêm nhóm</strong> để tự gom cụm câu hỏi đọc hiểu/chung dữ kiện.
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    {questionGroups.map((grp, gIdx) => {
+                      const memberCount = Object.entries(questionGroupMap).filter(
+                        ([qIdStr, idx]) => idx === gIdx && selectedIds.includes(Number(qIdStr)),
+                      ).length;
+                      return (
+                        <div
+                          key={gIdx}
+                          className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-indigo-200/80 dark:border-indigo-900/70 space-y-1.5"
+                        >
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="text"
+                              value={grp.title}
+                              onChange={(e) =>
+                                setQuestionGroups((prev) =>
+                                  prev.map((item, idx) =>
+                                    idx === gIdx ? { ...item, title: e.target.value } : item,
+                                  ),
+                                )
+                              }
+                              placeholder="Tên nhóm (VD: Đoạn văn 1 / Dữ kiện câu 1–4)"
+                              aria-label={`Tên nhóm câu hỏi ${gIdx + 1}`}
+                              className="flex-1 px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-semibold"
+                            />
+                            <span className="text-[11px] font-mono text-indigo-700 dark:text-indigo-300 whitespace-nowrap">
+                              {memberCount} câu
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => removeQuestionGroup(gIdx)}
+                              aria-label={`Xóa nhóm ${grp.title || gIdx + 1}`}
+                              className="p-1.5 rounded border border-slate-200 dark:border-slate-700 text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                            </button>
+                          </div>
+                          <textarea
+                            rows={2}
+                            value={grp.context}
+                            onChange={(e) =>
+                              setQuestionGroups((prev) =>
+                                prev.map((item, idx) =>
+                                  idx === gIdx ? { ...item, context: e.target.value } : item,
+                                ),
+                              )
+                            }
+                            placeholder="Đoạn ngữ liệu / bài đọc / đề bài chung cho các câu trong nhóm..."
+                            aria-label={`Ngữ liệu nhóm câu hỏi ${gIdx + 1}`}
+                            className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {shuffleNotice && (
+              <div
+                role="status"
+                className="px-3 py-2 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-xs text-emerald-800 dark:text-emerald-200 flex items-center justify-between gap-2"
+              >
+                <span className="flex items-center gap-1.5 min-w-0">
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>{shuffleNotice}</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShuffleNotice('')}
+                  aria-label="Đóng thông báo"
+                  className="p-0.5 rounded hover:bg-emerald-100 dark:hover:bg-emerald-900/50 shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" aria-hidden="true" />
+                </button>
               </div>
             )}
 
@@ -1495,6 +1741,143 @@ export function TeacherExamFormPage() {
               </div>
             )}
 
+            {pickMode === 'MANUAL' && selectedIds.length > 0 && (
+              <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                      Thứ tự câu hỏi trong đề ({selectedIds.length} câu)
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {shuffleMode === 'GROUP'
+                        ? 'Đang bật giữ nguyên cụm câu hỏi nhóm khi đảo đề.'
+                        : shuffleMode === 'PARTIAL_BY_SECTION'
+                          ? 'Đang bật đảo câu hỏi theo từng phần / chuyên đề.'
+                          : 'Kéo vị trí bằng mũi tên hoặc bấm Đảo câu hỏi để trộn thứ tự đề gốc.'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleShuffleSelectedQuestions}
+                    disabled={selectedIds.length < 2}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold disabled:opacity-50"
+                  >
+                    <Shuffle className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Đảo câu hỏi</span>
+                  </button>
+                </div>
+
+                <div className="space-y-1.5 max-h-64 overflow-y-auto pr-1">
+                  {selectedIds.map((qId, orderIdx) => {
+                    const qObj = bankQuestions.find((b) => b.id === qId);
+                    const gIdx = questionGroupMap[qId];
+                    const activeGroup = gIdx !== undefined ? questionGroups[gIdx] : undefined;
+                    const prevQId = orderIdx > 0 ? selectedIds[orderIdx - 1] : null;
+                    const prevGIdx = prevQId !== null ? questionGroupMap[prevQId] : undefined;
+                    const showGroupTag = activeGroup && prevGIdx !== gIdx;
+
+                    return (
+                      <div key={qId} className="space-y-1">
+                        {showGroupTag && (
+                          <div className="flex items-center gap-1.5 px-2 py-0.5 text-[11px] font-semibold text-indigo-700 dark:text-indigo-300">
+                            <Layers className="w-3 h-3 shrink-0" aria-hidden="true" />
+                            <span className="truncate">{activeGroup.title || `Nhóm #${gIdx + 1}`}</span>
+                          </div>
+                        )}
+                        <div
+                          className={`flex flex-wrap items-center gap-2 px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-900 text-xs ${
+                            activeGroup
+                              ? 'ml-2 border-indigo-200 dark:border-indigo-900 border-l-4 border-l-indigo-500'
+                              : 'border-slate-200 dark:border-slate-800'
+                          }`}
+                        >
+                          <span className="font-mono font-bold text-slate-500 w-7 shrink-0">
+                            #{orderIdx + 1}
+                          </span>
+                          <div className="min-w-0 flex-1 truncate">
+                            {qObj ? (
+                              <span className="text-slate-800 dark:text-slate-200">
+                                {qObj.content.replace(/\s+/g, ' ').slice(0, 90)}
+                                {qObj.content.length > 90 ? '…' : ''}
+                              </span>
+                            ) : (
+                              <span className="text-slate-500 font-mono">Câu hỏi #{qId}</span>
+                            )}
+                          </div>
+
+                          {questionGroups.length > 0 && (
+                            <select
+                              value={gIdx !== undefined && questionGroups[gIdx] ? gIdx : -1}
+                              onChange={(e) => {
+                                const val = Number(e.target.value);
+                                setQuestionGroupMap((prev) => {
+                                  const next = { ...prev };
+                                  if (val < 0) delete next[qId];
+                                  else next[qId] = val;
+                                  return next;
+                                });
+                              }}
+                              aria-label={`Chọn nhóm cho câu thứ ${orderIdx + 1}`}
+                              className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-[11px] max-w-[150px]"
+                            >
+                              <option value={-1}>Không nhóm</option>
+                              {questionGroups.map((g, gi) => (
+                                <option key={gi} value={gi}>
+                                  {g.title || `Nhóm #${gi + 1}`}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+
+                          {shuffleMode === 'PARTIAL_BY_SECTION' && (
+                            <input
+                              type="text"
+                              value={questionSections[qId] ?? ''}
+                              onChange={(e) =>
+                                setQuestionSections((prev) => ({ ...prev, [qId]: e.target.value }))
+                              }
+                              placeholder="Phần..."
+                              aria-label={`Phần cho câu thứ ${orderIdx + 1}`}
+                              className="w-24 px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-[11px]"
+                            />
+                          )}
+
+                          <div className="flex items-center gap-0.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => moveSelectedQuestion(orderIdx, -1)}
+                              disabled={orderIdx === 0}
+                              aria-label={`Chuyển câu ${orderIdx + 1} lên trên`}
+                              className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-30"
+                            >
+                              <ArrowUp className="w-3.5 h-3.5" aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => moveSelectedQuestion(orderIdx, 1)}
+                              disabled={orderIdx === selectedIds.length - 1}
+                              aria-label={`Chuyển câu ${orderIdx + 1} xuống dưới`}
+                              className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-30"
+                            >
+                              <ArrowDown className="w-3.5 h-3.5" aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => toggleSelectQuestion(qId)}
+                              aria-label={`Bỏ câu ${orderIdx + 1} khỏi đề`}
+                              className="p-1 rounded text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40"
+                            >
+                              <X className="w-3.5 h-3.5" aria-hidden="true" />
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             {pickMode === 'MANUAL' &&
               (bankQuestions.length === 0 ? (
                 <div className="p-6 text-center text-sm text-slate-500 space-y-2">
@@ -1517,6 +1900,9 @@ export function TeacherExamFormPage() {
                 <div className="space-y-2.5 max-h-[540px] overflow-y-auto pr-1">
                   {bankQuestions.map((q) => {
                     const checked = selectedIds.includes(q.id);
+                    const assignedGIdx = questionGroupMap[q.id];
+                    const assignedGroup =
+                      assignedGIdx !== undefined ? questionGroups[assignedGIdx] : undefined;
                     return (
                       <div
                         key={q.id}
@@ -1534,9 +1920,17 @@ export function TeacherExamFormPage() {
                             className="mt-1 w-4 h-4 accent-blue-700 shrink-0"
                           />
                           <div className="min-w-0 space-y-1 flex-1">
-                            <p className="text-xs text-slate-500 dark:text-slate-400">
-                              #{q.id} · {formatQuestionType(q.type)} · {formatDifficulty(q.difficulty)}{' '}
-                              {q.chapter ? `· ${q.chapter}` : ''}
+                            <p className="text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-1.5">
+                              <span>
+                                #{q.id} · {formatQuestionType(q.type)} · {formatDifficulty(q.difficulty)}{' '}
+                                {q.chapter ? `· ${q.chapter}` : ''}
+                              </span>
+                              {checked && assignedGroup && (
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 text-[11px] font-semibold">
+                                  <Layers className="w-3 h-3" aria-hidden="true" />
+                                  <span>{assignedGroup.title}</span>
+                                </span>
+                              )}
                             </p>
                             <div className="text-sm font-medium">
                               <MathText text={q.content} />
@@ -1544,7 +1938,7 @@ export function TeacherExamFormPage() {
                           </div>
                         </label>
 
-                        {checked && (shuffleMode === 'PARTIAL_BY_SECTION' || shuffleMode === 'GROUP') && (
+                        {checked && (shuffleMode === 'PARTIAL_BY_SECTION' || questionGroups.length > 0) && (
                           <div className="pl-7 flex flex-wrap items-center gap-2">
                             {shuffleMode === 'PARTIAL_BY_SECTION' && (
                               <input
@@ -1557,21 +1951,25 @@ export function TeacherExamFormPage() {
                                 className="px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
                               />
                             )}
-                            {shuffleMode === 'GROUP' && questionGroups.length > 0 && (
+                            {questionGroups.length > 0 && (
                               <select
-                                value={questionGroupMap[q.id] ?? -1}
-                                onChange={(e) =>
-                                  setQuestionGroupMap((prev) => ({
-                                    ...prev,
-                                    [q.id]: Number(e.target.value),
-                                  }))
-                                }
+                                value={assignedGroup ? assignedGIdx : -1}
+                                onChange={(e) => {
+                                  const val = Number(e.target.value);
+                                  setQuestionGroupMap((prev) => {
+                                    const next = { ...prev };
+                                    if (val < 0) delete next[q.id];
+                                    else next[q.id] = val;
+                                    return next;
+                                  });
+                                }}
+                                aria-label={`Gán nhóm cho câu hỏi #${q.id}`}
                                 className="px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
                               >
-                                <option value={-1}>Không thuộc cụm đọc</option>
+                                <option value={-1}>Không thuộc nhóm</option>
                                 {questionGroups.map((g, gIdx) => (
                                   <option key={gIdx} value={gIdx}>
-                                    {g.title || `Cụm #${gIdx + 1}`}
+                                    {g.title || `Nhóm #${gIdx + 1}`}
                                   </option>
                                 ))}
                               </select>

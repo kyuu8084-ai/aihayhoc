@@ -14,6 +14,7 @@ import {
   BookOpen,
   Check,
   CheckCircle2,
+  Layers,
   Loader2,
   Pencil,
   RefreshCw,
@@ -68,6 +69,8 @@ interface GeneratedQuestionItem {
   statements?: GeneratedStatement[] | null;
   numericConfig?: GeneratedNumericConfig | null;
   explanation: string | null;
+  groupTitle?: string | null;
+  groupContext?: string | null;
   sourceExcerpt: string | null;
   chunkText: string | null;
   reviewStatus: 'PENDING' | 'APPROVED' | 'REJECTED' | 'EDITED';
@@ -93,20 +96,31 @@ interface BatchDetail {
   status: 'PROCESSING' | 'DONE' | 'FAILED';
 }
 
+export interface ExtractedQuestionGroup {
+  title: string;
+  context: string | null;
+  questionIds: number[];
+}
+
+export interface SaveAiBatchResult {
+  questionIds: number[];
+  groups: ExtractedQuestionGroup[];
+}
+
 export interface ExamAiFilePanelHandle {
   isProcessing: () => boolean;
   getSelectedCount: () => number;
   /**
    * Saves any unsaved checked AI questions into the question bank and returns
-   * the corresponding bank question IDs (including any already-saved checked ones).
+   * the corresponding bank question IDs plus any grouped-question metadata.
    */
-  ensureSavedQuestionIds: () => Promise<number[]>;
+  ensureSavedQuestionIds: () => Promise<SaveAiBatchResult>;
 }
 
 interface ExamAiFilePanelProps {
   subjectId: number;
   subjectName: string;
-  onSavedToBank: (questionIdsInBank: number[]) => void;
+  onSavedToBank: (questionIdsInBank: number[], extractedGroups?: ExtractedQuestionGroup[]) => void;
   onSelectedCountChange?: (count: number) => void;
 }
 
@@ -160,6 +174,8 @@ export const ExamAiFilePanel = forwardRef<ExamAiFilePanelHandle, ExamAiFilePanel
       statements: GeneratedStatement[];
       numericConfig: GeneratedNumericConfig;
       explanation: string;
+      groupTitle: string;
+      groupContext: string;
     } | null>(null);
     const [savingEditId, setSavingEditId] = useState<number | null>(null);
     const [regeneratingId, setRegeneratingId] = useState<number | null>(null);
@@ -329,10 +345,10 @@ export const ExamAiFilePanel = forwardRef<ExamAiFilePanelHandle, ExamAiFilePanel
       }
     };
 
-    const ensureSavedQuestionIds = useCallback(async (): Promise<number[]> => {
-      if (!activeBatchId) return [];
+    const ensureSavedQuestionIds = useCallback(async (): Promise<SaveAiBatchResult> => {
+      if (!activeBatchId) return { questionIds: [], groups: [] };
       const chosenIds = questions.filter((q) => selectedIds.has(q.id)).map((q) => q.id);
-      if (chosenIds.length === 0) return [];
+      if (chosenIds.length === 0) return { questionIds: [], groups: [] };
 
       const res = await apiFetch(`/api/questions/generate-batches/${activeBatchId}/save`, {
         method: 'POST',
@@ -342,9 +358,10 @@ export const ExamAiFilePanel = forwardRef<ExamAiFilePanelHandle, ExamAiFilePanel
       if (!res.ok) throw new Error(data.error || 'Không thể lưu câu hỏi AI vào ngân hàng.');
 
       const bankIds: number[] = Array.isArray(data.questionIdsInBank) ? data.questionIdsInBank : [];
+      const extractedGroups: ExtractedQuestionGroup[] = Array.isArray(data.groups) ? data.groups : [];
       await fetchBatchDetail(activeBatchId, false);
-      onSavedToBank(bankIds);
-      return bankIds;
+      onSavedToBank(bankIds, extractedGroups);
+      return { questionIds: bankIds, groups: extractedGroups };
     }, [activeBatchId, questions, selectedIds, apiFetch, fetchBatchDetail, onSavedToBank]);
 
     useImperativeHandle(
@@ -362,8 +379,12 @@ export const ExamAiFilePanel = forwardRef<ExamAiFilePanelHandle, ExamAiFilePanel
       setNoticeMsg('');
       setSavingBatch(true);
       try {
-        const bankIds = await ensureSavedQuestionIds();
-        setNoticeMsg(`Đã lưu và gắn ${bankIds.length} câu hỏi vào đề thi.`);
+        const result = await ensureSavedQuestionIds();
+        const grpSuffix =
+          result.groups.length > 0
+            ? ` (tự động nhận diện ${result.groups.length} nhóm câu hỏi chung ngữ liệu)`
+            : '';
+        setNoticeMsg(`Đã lưu và gắn ${result.questionIds.length} câu hỏi vào đề thi${grpSuffix}.`);
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Lỗi lưu câu hỏi.');
       } finally {
@@ -430,6 +451,8 @@ export const ExamAiFilePanel = forwardRef<ExamAiFilePanelHandle, ExamAiFilePanel
           unit: null,
         },
         explanation: q.explanation ?? '',
+        groupTitle: q.groupTitle ?? '',
+        groupContext: q.groupContext ?? '',
       });
     };
 
@@ -453,6 +476,8 @@ export const ExamAiFilePanel = forwardRef<ExamAiFilePanelHandle, ExamAiFilePanel
             numericConfig:
               editDraft.type === 'SHORT_ANSWER_NUMBER' ? editDraft.numericConfig : null,
             explanation: editDraft.explanation || null,
+            groupTitle: editDraft.groupTitle.trim() || null,
+            groupContext: editDraft.groupContext.trim() || null,
           }),
         });
         const data = await res.json();
@@ -563,6 +588,19 @@ export const ExamAiFilePanel = forwardRef<ExamAiFilePanelHandle, ExamAiFilePanel
       () => selectedQuestions.filter((q) => !q.savedQuestionId).length,
       [selectedQuestions],
     );
+    const detectedGroupsSummary = useMemo(() => {
+      const groupKeys = new Map<string, number>();
+      let groupedQuestions = 0;
+      for (const q of questions) {
+        const t = (q.groupTitle ?? '').trim();
+        const c = (q.groupContext ?? '').trim();
+        if (!t && !c) continue;
+        groupedQuestions += 1;
+        const key = `${t.toLowerCase()}::${c.toLowerCase()}`;
+        groupKeys.set(key, (groupKeys.get(key) ?? 0) + 1);
+      }
+      return { groupCount: groupKeys.size, groupedQuestions };
+    }, [questions]);
 
     const isCustomCount = generationMode === 'FIXED_COUNT' && !PRESET_COUNTS.includes(count);
 
@@ -954,6 +992,16 @@ export const ExamAiFilePanel = forwardRef<ExamAiFilePanelHandle, ExamAiFilePanel
                 </div>
               )}
 
+              {questions.length > 0 && detectedGroupsSummary.groupCount > 0 && (
+                <div className="px-3 py-2 rounded-lg bg-indigo-50/80 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-900 text-xs text-indigo-800 dark:text-indigo-200 flex items-center gap-2">
+                  <Layers className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>
+                    Đã phát hiện <strong className="font-mono">{detectedGroupsSummary.groupCount}</strong> nhóm câu hỏi (
+                    <strong className="font-mono">{detectedGroupsSummary.groupedQuestions}</strong> câu chung ngữ liệu) từ tệp. Khi lưu vào đề, các câu cùng nhóm sẽ tự động được gom cụm và giữ nguyên thứ tự khi trộn đề.
+                  </span>
+                </div>
+              )}
+
               {questions.length > 0 && (
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
                   Các câu hỏi được tick chọn bên dưới ({selectedQuestions.length} câu) sẽ tự động được lưu và đưa vào đề thi khi bạn bấm <strong>Tạo &amp; Giao đề thi</strong>.
@@ -967,39 +1015,75 @@ export const ExamAiFilePanel = forwardRef<ExamAiFilePanelHandle, ExamAiFilePanel
                   const isChecked = selectedIds.has(q.id);
                   const isEditing = editingId === q.id && editDraft !== null;
                   const isRegen = regeneratingId === q.id;
+                  const qGroupTitle = (q.groupTitle ?? '').trim();
+                  const qGroupContext = (q.groupContext ?? '').trim();
+                  const hasGroup = Boolean(qGroupTitle || qGroupContext);
+                  const groupKey = hasGroup
+                    ? `${qGroupTitle.toLowerCase()}::${qGroupContext.toLowerCase()}`
+                    : '';
+                  const prevQ = idx > 0 ? questions[idx - 1] : null;
+                  const prevGroupKey =
+                    prevQ && ((prevQ.groupTitle ?? '').trim() || (prevQ.groupContext ?? '').trim())
+                      ? `${(prevQ.groupTitle ?? '').trim().toLowerCase()}::${(prevQ.groupContext ?? '').trim().toLowerCase()}`
+                      : '';
+                  const showGroupBanner = hasGroup && groupKey !== prevGroupKey;
 
                   return (
-                    <article
-                      key={q.id}
-                      className={`p-4 rounded-xl border transition-colors ${
-                        isChecked
-                          ? 'bg-white dark:bg-slate-900 border-blue-500/60'
-                          : 'bg-slate-50 dark:bg-slate-900/60 border-slate-200 dark:border-slate-800 opacity-85'
-                      }`}
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-100 dark:border-slate-800">
-                        <label className="inline-flex items-center gap-2 cursor-pointer text-xs">
-                          <input
-                            type="checkbox"
-                            checked={isChecked}
-                            onChange={() => toggleSelectQuestion(q.id)}
-                            className="w-4 h-4 accent-blue-700"
-                            aria-label={`Chọn câu hỏi AI #${idx + 1} vào đề`}
-                          />
-                          <span className="font-bold text-slate-900 dark:text-white">Câu {idx + 1}</span>
-                          <span className="text-slate-400">·</span>
-                          <span className="text-slate-600 dark:text-slate-300">{formatQuestionType(q.type)}</span>
-                          <span className="text-slate-400">·</span>
-                          <span className="text-slate-600 dark:text-slate-300">{formatDifficulty(q.difficulty)}</span>
-                          {q.savedQuestionId && (
-                            <>
-                              <span className="text-slate-400">·</span>
-                              <span className="text-emerald-700 dark:text-emerald-400 font-semibold">
-                                Đã lưu #{q.savedQuestionId}
-                              </span>
-                            </>
+                    <div key={q.id} className="space-y-1.5">
+                      {showGroupBanner && (
+                        <div className="px-3.5 py-2.5 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/35 border border-indigo-200 dark:border-indigo-900 space-y-1">
+                          <div className="flex items-center gap-1.5 text-xs font-bold text-indigo-800 dark:text-indigo-200">
+                            <Layers className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                            <span>{qGroupTitle || 'Nhóm câu hỏi chung ngữ liệu'}</span>
+                          </div>
+                          {qGroupContext && (
+                            <div className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed max-h-28 overflow-y-auto whitespace-pre-wrap">
+                              <MathText text={qGroupContext} />
+                            </div>
                           )}
-                        </label>
+                        </div>
+                      )}
+                      <article
+                        className={`p-4 rounded-xl border transition-colors ${
+                          hasGroup ? 'ml-2 border-l-4 border-l-indigo-500 ' : ''
+                        }${
+                          isChecked
+                            ? 'bg-white dark:bg-slate-900 border-blue-500/60'
+                            : 'bg-slate-50 dark:bg-slate-900/60 border-slate-200 dark:border-slate-800 opacity-85'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-100 dark:border-slate-800">
+                          <label className="inline-flex flex-wrap items-center gap-2 cursor-pointer text-xs">
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() => toggleSelectQuestion(q.id)}
+                              className="w-4 h-4 accent-blue-700"
+                              aria-label={`Chọn câu hỏi AI #${idx + 1} vào đề`}
+                            />
+                            <span className="font-bold text-slate-900 dark:text-white">Câu {idx + 1}</span>
+                            <span className="text-slate-400">·</span>
+                            <span className="text-slate-600 dark:text-slate-300">{formatQuestionType(q.type)}</span>
+                            <span className="text-slate-400">·</span>
+                            <span className="text-slate-600 dark:text-slate-300">{formatDifficulty(q.difficulty)}</span>
+                            {hasGroup && (
+                              <>
+                                <span className="text-slate-400">·</span>
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 font-semibold text-[11px]">
+                                  <Layers className="w-3 h-3" aria-hidden="true" />
+                                  <span className="max-w-[160px] truncate">{qGroupTitle || 'Câu hỏi nhóm'}</span>
+                                </span>
+                              </>
+                            )}
+                            {q.savedQuestionId && (
+                              <>
+                                <span className="text-slate-400">·</span>
+                                <span className="text-emerald-700 dark:text-emerald-400 font-semibold">
+                                  Đã lưu #{q.savedQuestionId}
+                                </span>
+                              </>
+                            )}
+                          </label>
 
                         <div className="flex items-center gap-1.5">
                           <button
@@ -1182,6 +1266,26 @@ export const ExamAiFilePanel = forwardRef<ExamAiFilePanelHandle, ExamAiFilePanel
                               className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
                             />
                           </div>
+                          <div className="p-2.5 rounded-lg bg-indigo-50/50 dark:bg-indigo-950/25 border border-indigo-200/80 dark:border-indigo-900/70 space-y-1.5">
+                            <label className="font-semibold text-[11px] text-indigo-800 dark:text-indigo-200 flex items-center gap-1">
+                              <Layers className="w-3 h-3" aria-hidden="true" />
+                              <span>Nhóm câu hỏi chung ngữ liệu (để trống nếu là câu đơn)</span>
+                            </label>
+                            <input
+                              type="text"
+                              value={editDraft.groupTitle}
+                              onChange={(e) => setEditDraft({ ...editDraft, groupTitle: e.target.value })}
+                              placeholder="Tên nhóm (VD: Đoạn văn 1 / Dữ kiện câu 1–4)"
+                              className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
+                            />
+                            <textarea
+                              rows={2}
+                              value={editDraft.groupContext}
+                              onChange={(e) => setEditDraft({ ...editDraft, groupContext: e.target.value })}
+                              placeholder="Đoạn văn / đề bài chung cho các câu trong nhóm..."
+                              className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
+                            />
+                          </div>
                           <div className="flex items-center justify-end gap-2">
                             <button
                               type="button"
@@ -1299,7 +1403,8 @@ export const ExamAiFilePanel = forwardRef<ExamAiFilePanelHandle, ExamAiFilePanel
                           </div>
                         </div>
                       )}
-                    </article>
+                      </article>
+                    </div>
                   );
                 })}
               </div>

@@ -560,6 +560,8 @@ export const generatedQuestions = pgTable('generated_questions', {
   statements: jsonb('statements').$type<GeneratedTrueFalseStatement[]>(),
   numericConfig: jsonb('numeric_config').$type<GeneratedNumericConfig>(),
   explanation: text('explanation'),
+  groupTitle: text('group_title'),
+  groupContext: text('group_context'),
   sourceExcerpt: text('source_excerpt'),
   chunkText: text('chunk_text'),
   reviewStatus: text('review_status').notNull().default('PENDING'), // 'PENDING' | 'APPROVED' | 'REJECTED' | 'EDITED'

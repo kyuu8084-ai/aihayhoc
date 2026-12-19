@@ -87,6 +87,8 @@ const GENERATED_QUESTIONS_SCHEMA = {
             required: ['correctAnswer', 'answerFormat'],
           },
           explanation: { type: 'string' },
+          groupTitle: { type: 'string' },
+          groupContext: { type: 'string' },
           sourceExcerpt: { type: 'string' },
         },
         required: ['content', 'type', 'difficulty', 'explanation', 'sourceExcerpt'],
@@ -115,7 +117,8 @@ QUY TẮC BẮT BUỘC:
     - Với SINGLE_CHOICE / MULTI_CHOICE: chỉ ra thêm ngắn gọn vì sao các phương án nhiễu dễ nhầm lại sai (nếu hữu ích).
     - Với SHORT_ANSWER_NUMBER: ghi rõ từng bước tính toán để ra đáp án số chính xác kèm đơn vị.
 11. Trường "sourceExcerpt" phải trích nguyên văn 1-3 câu từ đoạn tài liệu nguồn chứng minh cho câu hỏi và đáp án.
-12. Không trùng lặp ý với các câu hỏi đã có trước đó.`;
+12. Không trùng lặp ý với các câu hỏi đã có trước đó.
+13. CÂU HỎI NHÓM (CÂU HỎI CHÙM / CHUNG NGỮ LIỆU): Nếu trên file có từ 2 câu hỏi trở lên cùng dựa vào chung một đoạn văn, bài đọc, tình huống, bảng số liệu, hội thoại hoặc dữ kiện chung (ví dụ: "Đọc đoạn văn sau và trả lời các câu 1–4", "Dựa vào thông tin dưới đây trả lời câu 5, 6", "Read the following passage..."), HÃY gán CÙNG MỘT "groupTitle" ngắn gọn giống hệt nhau (ví dụ: "Đoạn văn 1: Quang hợp ở thực vật", "Dữ kiện câu 1–4") và cùng một "groupContext" chứa đầy đủ nguyên văn đoạn ngữ liệu chung đó cho TẤT CẢ các câu hỏi thuộc nhóm. Với câu hỏi độc lập không thuộc nhóm nào, bỏ qua hoặc để chuỗi rỗng cho "groupTitle" và "groupContext".`;
 
 function describeRequestedType(type: AiQuestionTypeRequest): string {
   switch (type) {

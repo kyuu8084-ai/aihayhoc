@@ -44,6 +44,8 @@ export interface NormalizedGeneratedQuestion {
   statements?: NormalizedGeneratedStatement[];
   numericConfig?: NormalizedGeneratedNumericConfig;
   explanation: string;
+  groupTitle?: string | null;
+  groupContext?: string | null;
   sourceExcerpt: string;
   chunkText: string;
 }
@@ -289,6 +291,17 @@ export function validateAndNormalizeGeneratedQuestions(
         ? item['sourceExcerpt'].trim()
         : opts.chunkText.slice(0, 220).trim();
 
+    const rawGroupTitle =
+      typeof item['groupTitle'] === 'string' ? item['groupTitle'].replace(/\s+/g, ' ').trim() : '';
+    const rawGroupContext =
+      typeof item['groupContext'] === 'string' ? item['groupContext'].trim() : '';
+    const groupTitle = rawGroupTitle
+      ? rawGroupTitle.slice(0, 200)
+      : rawGroupContext
+        ? `Nhóm câu hỏi: ${rawGroupContext.slice(0, 48).replace(/\s+\S*$/, '').trim() || 'Chung ngữ liệu'}`
+        : null;
+    const groupContext = rawGroupContext ? rawGroupContext.slice(0, 6000) : null;
+
     if (resolvedType === 'TRUE_FALSE_GROUP') {
       const rawStmts = Array.isArray(item['statements']) ? item['statements'] : [];
       const normalizedStmts: NormalizedGeneratedStatement[] = rawStmts
@@ -325,6 +338,8 @@ export function validateAndNormalizeGeneratedQuestions(
         options: [],
         statements: labeledStmts,
         explanation,
+        groupTitle,
+        groupContext,
         sourceExcerpt,
         chunkText: opts.chunkText,
       });
@@ -384,6 +399,8 @@ export function validateAndNormalizeGeneratedQuestions(
           unit,
         },
         explanation,
+        groupTitle,
+        groupContext,
         sourceExcerpt,
         chunkText: opts.chunkText,
       });
@@ -460,6 +477,8 @@ export function validateAndNormalizeGeneratedQuestions(
       difficulty: resolvedDifficulty,
       options: normalizedOpts,
       explanation,
+      groupTitle,
+      groupContext,
       sourceExcerpt,
       chunkText: opts.chunkText,
     });

@@ -386,6 +386,8 @@ async function runChunkPlanForBatch(params: {
               statements: q.statements ?? null,
               numericConfig: q.numericConfig ?? null,
               explanation: q.explanation,
+              groupTitle: q.groupTitle ?? null,
+              groupContext: q.groupContext ?? null,
               sourceExcerpt: q.sourceExcerpt,
               chunkText: q.chunkText,
               reviewStatus: 'PENDING',
@@ -493,6 +495,8 @@ async function runChunkPlanForBatch(params: {
                 statements: q.statements ?? null,
                 numericConfig: q.numericConfig ?? null,
                 explanation: q.explanation,
+                groupTitle: q.groupTitle ?? null,
+                groupContext: q.groupContext ?? null,
                 sourceExcerpt: q.sourceExcerpt,
                 chunkText: q.chunkText,
                 reviewStatus: 'PENDING',
@@ -551,6 +555,8 @@ async function runChunkPlanForBatch(params: {
                 statements: q.statements ?? null,
                 numericConfig: q.numericConfig ?? null,
                 explanation: q.explanation,
+                groupTitle: q.groupTitle ?? null,
+                groupContext: q.groupContext ?? null,
                 sourceExcerpt: q.sourceExcerpt,
                 chunkText: q.chunkText,
                 reviewStatus: 'PENDING',
@@ -1267,6 +1273,8 @@ const updateGeneratedQuestionSchema = z.object({
     .optional()
     .nullable(),
   explanation: z.string().trim().max(3000).optional().nullable(),
+  groupTitle: z.string().trim().max(200).optional().nullable(),
+  groupContext: z.string().trim().max(6000).optional().nullable(),
   reviewStatus: z.enum(['PENDING', 'APPROVED', 'REJECTED', 'EDITED']).optional(),
 });
 
@@ -1346,6 +1354,8 @@ router.patch(
               : null,
           numericConfig: data.type === 'SHORT_ANSWER_NUMBER' ? data.numericConfig ?? null : null,
           explanation: data.explanation ?? null,
+          ...(data.groupTitle !== undefined ? { groupTitle: data.groupTitle || null } : {}),
+          ...(data.groupContext !== undefined ? { groupContext: data.groupContext || null } : {}),
           reviewStatus: data.reviewStatus ?? 'EDITED',
         })
         .where(eq(generatedQuestions.id, id))
@@ -1480,6 +1490,8 @@ router.post(
           statements: replacement.statements ?? null,
           numericConfig: replacement.numericConfig ?? null,
           explanation: replacement.explanation,
+          groupTitle: replacement.groupTitle ?? existing.groupTitle ?? null,
+          groupContext: replacement.groupContext ?? existing.groupContext ?? null,
           sourceExcerpt: replacement.sourceExcerpt,
           reviewStatus: 'PENDING',
         })
@@ -1845,12 +1857,37 @@ router.post(
       let savedCount = 0;
       let skippedCount = 0;
       const questionIdsInBank: number[] = [];
+      const groupBuckets = new Map<
+        string,
+        { title: string; context: string | null; questionIds: number[] }
+      >();
+
+      const recordGroupForBankQuestion = (
+        bankQuestionId: number,
+        rawTitle: string | null | undefined,
+        rawContext: string | null | undefined,
+      ) => {
+        const cleanTitle = (rawTitle ?? '').replace(/\s+/g, ' ').trim();
+        const cleanContext = (rawContext ?? '').trim() || null;
+        if (!cleanTitle && !cleanContext) return;
+        const resolvedTitle = cleanTitle || 'Nhóm câu hỏi chung ngữ liệu';
+        const key = `${resolvedTitle.toLowerCase()}::${(cleanContext ?? '').toLowerCase()}`;
+        let bucket = groupBuckets.get(key);
+        if (!bucket) {
+          bucket = { title: resolvedTitle, context: cleanContext, questionIds: [] };
+          groupBuckets.set(key, bucket);
+        }
+        if (!bucket.questionIds.includes(bankQuestionId)) {
+          bucket.questionIds.push(bankQuestionId);
+        }
+      };
 
       await db.transaction(async (tx) => {
         for (const item of rowsToSave) {
           if (item.savedQuestionId) {
             skippedCount += 1;
             questionIdsInBank.push(item.savedQuestionId);
+            recordGroupForBankQuestion(item.savedQuestionId, item.groupTitle, item.groupContext);
             continue;
           }
 
@@ -1888,6 +1925,7 @@ router.post(
               .set({ savedQuestionId: newQ.id, reviewStatus: 'APPROVED' })
               .where(eq(generatedQuestions.id, item.id));
             questionIdsInBank.push(newQ.id);
+            recordGroupForBankQuestion(newQ.id, item.groupTitle, item.groupContext);
             savedCount += 1;
             continue;
           }
@@ -1920,6 +1958,7 @@ router.post(
               .set({ savedQuestionId: newQ.id, reviewStatus: 'APPROVED' })
               .where(eq(generatedQuestions.id, item.id));
             questionIdsInBank.push(newQ.id);
+            recordGroupForBankQuestion(newQ.id, item.groupTitle, item.groupContext);
             savedCount += 1;
             continue;
           }
@@ -1960,6 +1999,7 @@ router.post(
             .where(eq(generatedQuestions.id, item.id));
 
           questionIdsInBank.push(newQ.id);
+          recordGroupForBankQuestion(newQ.id, item.groupTitle, item.groupContext);
           savedCount += 1;
         }
 
@@ -1973,7 +2013,8 @@ router.post(
         }
       });
 
-      res.json({ savedCount, skippedCount, questionIdsInBank });
+      const groups = Array.from(groupBuckets.values());
+      res.json({ savedCount, skippedCount, questionIdsInBank, groups });
     } catch (error) {
       console.error('Save generated batch questions error:', error);
       res.status(500).json({ error: 'Không thể lưu câu hỏi vào ngân hàng.' });
