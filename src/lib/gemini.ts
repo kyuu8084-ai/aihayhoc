@@ -7,7 +7,11 @@ import {
 } from '../utils/aiQuestionUtils.ts';
 
 const PRIMARY_MODEL = 'gemini-3.5-flash-lite';
+const TERTIARY_MODEL = 'gemini-helium';
 const FALLBACK_MODEL = 'gemini-4-hydrogen';
+
+const QUESTION_GEN_MODELS = [PRIMARY_MODEL, TERTIARY_MODEL, FALLBACK_MODEL];
+const ESSAY_OCR_MODELS = [FALLBACK_MODEL, TERTIARY_MODEL, PRIMARY_MODEL];
 
 function getAiClient(): GoogleGenAI {
   const apiKey = process.env['GEMINI_API_KEY']?.trim();
@@ -19,7 +23,7 @@ function getAiClient(): GoogleGenAI {
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
-      timeout: 25000,
+      timeout: 60000,
       headers: {
         'User-Agent': 'aistudio-build',
       },
@@ -101,11 +105,15 @@ QUY TẮC BẮT BUỘC:
 3. Với loại SINGLE_CHOICE: tạo đúng 4 đáp án trong "options", chỉ có ĐÚNG 1 đáp án có "isCorrect": true, 3 đáp án nhiễu có tính hợp lý cao.
 4. Với loại MULTI_CHOICE: tạo đúng 4 đáp án trong "options", có từ 2 đến 3 đáp án có "isCorrect": true.
 5. Với loại TRUE_FALSE: câu hỏi là một phát biểu/nhận định rõ ràng, tạo đúng 2 đáp án là "Đúng" và "Sai" trong "options" với 1 đáp án "isCorrect": true.
-6. Với loại TRUE_FALSE_GROUP: tạo 1 câu dẫn ngữ cảnh/bài toán kèm đúng 4 mệnh đề (a, b, c, d) trong "statements", mỗi mệnh đề độc lập có "isCorrectTrue" là true (Đúng) hoặc false (Sai) kèm giải thích ngắn ở "explanation". Để "options" là mảng rỗng [].
+6. Với loại TRUE_FALSE_GROUP: tạo 1 câu dẫn ngữ cảnh/bài toán kèm đúng 4 mệnh đề (a, b, c, d) trong "statements", mỗi mệnh đề độc lập có "isCorrectTrue" là true (Đúng) hoặc false (Sai) kèm "explanation" chỉ rõ lý do/phép tính/dẫn chứng cụ thể khiến mệnh đề đó Đúng hoặc Sai (KHÔNG viết chung chung kiểu "theo tài liệu"). Để "options" là mảng rỗng [].
 7. Với loại SHORT_ANSWER_NUMBER: câu hỏi yêu cầu tính ra 1 con số cụ thể (nguyên, thập phân, hoặc phân số), trả về đáp án số chuẩn xác trong "numericConfig" (correctAnswer là số thực, answerFormat là INTEGER | DECIMAL | FRACTION, kèm decimalPlaces, tolerance, unit nếu có). Để "options" là mảng rỗng [].
 8. Trường "type" chỉ nhận giá trị: "SINGLE_CHOICE", "MULTI_CHOICE", "TRUE_FALSE", "TRUE_FALSE_GROUP", hoặc "SHORT_ANSWER_NUMBER".
 9. Trường "difficulty" chỉ nhận giá trị: "EASY", "MEDIUM", hoặc "HARD".
-10. Trường "explanation" giải thích ngắn gọn, chính xác vì sao đáp án đúng được chọn.
+10. Trường "explanation" PHẢI giải thích CỤ THỂ vì sao đáp án đúng là đúng — TUYỆT ĐỐI KHÔNG viết chung chung (cấm các câu sáo rỗng như "Theo tài liệu", "Căn cứ nội dung bài học", "Đây là đáp án chính xác", "Đáp án đúng là A"). Yêu cầu:
+    - Nêu rõ khái niệm/quy tắc/định lý/công thức/dẫn chứng cụ thể chứng minh trực tiếp cho đáp án đúng.
+    - Với bài tính toán (Toán/Lý/Hóa/Sinh...): trình bày các bước biến đổi/tính toán ngắn gọn bằng LaTeX $...$ ra đúng kết quả.
+    - Với SINGLE_CHOICE / MULTI_CHOICE: chỉ ra thêm ngắn gọn vì sao các phương án nhiễu dễ nhầm lại sai (nếu hữu ích).
+    - Với SHORT_ANSWER_NUMBER: ghi rõ từng bước tính toán để ra đáp án số chính xác kèm đơn vị.
 11. Trường "sourceExcerpt" phải trích nguyên văn 1-3 câu từ đoạn tài liệu nguồn chứng minh cho câu hỏi và đáp án.
 12. Không trùng lặp ý với các câu hỏi đã có trước đó.`;
 
@@ -151,39 +159,75 @@ function parseJsonResponse(outputText: string | undefined): unknown {
   return JSON.parse(cleaned);
 }
 
+function getErrorStatusCode(error: unknown): string {
+  if (!error || typeof error !== 'object') return '';
+  const errObj = error as { status?: unknown; statusCode?: unknown; code?: unknown };
+  const parts: string[] = [];
+  if (errObj.status !== undefined && errObj.status !== null) parts.push(String(errObj.status));
+  if (errObj.statusCode !== undefined && errObj.statusCode !== null) parts.push(String(errObj.statusCode));
+  if (errObj.code !== undefined && errObj.code !== null) parts.push(String(errObj.code));
+  return parts.join(' ').toLowerCase();
+}
+
+export function isTransientGeminiError(error: unknown): boolean {
+  const msg = (error instanceof Error ? error.message : String(error)).toLowerCase();
+  const statusStr = getErrorStatusCode(error);
+  const combined = `${statusStr} ${msg}`;
+  return (
+    combined.includes('500') ||
+    combined.includes('502') ||
+    combined.includes('503') ||
+    combined.includes('504') ||
+    combined.includes('429') ||
+    combined.includes('high demand') ||
+    combined.includes('unavailable') ||
+    combined.includes('overloaded') ||
+    combined.includes('resource_exhausted') ||
+    combined.includes('internal') ||
+    combined.includes('deadline') ||
+    combined.includes('rate limit') ||
+    combined.includes('econnreset') ||
+    combined.includes('etimedout') ||
+    combined.includes('timed out') ||
+    combined.includes('timeout') ||
+    combined.includes('fetch failed')
+  );
+}
+
 function formatGeminiError(error: unknown): Error {
   const message = error instanceof Error ? error.message : String(error);
-  const lower = message.toLowerCase();
-  if (message.includes('503') || lower.includes('high demand') || lower.includes('unavailable')) {
+  const combined = `${getErrorStatusCode(error)} ${message}`.toLowerCase();
+  if (
+    combined.includes('503') ||
+    combined.includes('high demand') ||
+    combined.includes('unavailable') ||
+    combined.includes('overloaded')
+  ) {
     return new Error('Dịch vụ AI đang có lượng truy cập cao tạm thời (503). Vui lòng thử lại sau ít phút.');
   }
-  if (message.includes('429') || lower.includes('rate limit') || lower.includes('quota')) {
+  if (
+    combined.includes('429') ||
+    combined.includes('rate limit') ||
+    combined.includes('quota') ||
+    combined.includes('resource_exhausted')
+  ) {
     return new Error('Hệ thống AI đang quá tải hoặc vượt hạn mức tạm thời. Vui lòng thử lại sau ít phút.');
   }
-  if (message.includes('401') || message.includes('403') || lower.includes('api key')) {
+  if (combined.includes('401') || combined.includes('403') || combined.includes('api key')) {
     return new Error('Khóa API Gemini không hợp lệ hoặc chưa được cấp quyền.');
+  }
+  if (combined.includes('timeout') || combined.includes('timed out') || combined.includes('deadline')) {
+    return new Error('Yêu cầu tới dịch vụ AI bị quá thời gian chờ. Vui lòng thử lại.');
   }
   return error instanceof Error ? error : new Error('Lỗi khi gọi dịch vụ AI tạo câu hỏi.');
 }
 
-function isTransientGeminiError(error: unknown): boolean {
-  const msg = (error instanceof Error ? error.message : String(error)).toLowerCase();
-  return (
-    msg.includes('503') ||
-    msg.includes('502') ||
-    msg.includes('429') ||
-    msg.includes('high demand') ||
-    msg.includes('unavailable') ||
-    msg.includes('econnreset') ||
-    msg.includes('timed out')
-  );
-}
-
 async function withModelFallback<T>(
   fn: (modelName: string) => Promise<T>,
-  maxRetriesPerModel = 1,
+  options: { models?: string[]; maxRetriesPerModel?: number } = {},
 ): Promise<T> {
-  const models = [PRIMARY_MODEL, FALLBACK_MODEL];
+  const models = options.models ?? QUESTION_GEN_MODELS;
+  const maxRetriesPerModel = options.maxRetriesPerModel ?? 2;
   let lastError: unknown;
 
   for (const model of models) {
@@ -192,14 +236,19 @@ async function withModelFallback<T>(
         return await fn(model);
       } catch (err) {
         lastError = err;
-        if (attempt < maxRetriesPerModel && isTransientGeminiError(err)) {
-          await new Promise((resolve) => setTimeout(resolve, 1000 * (attempt + 1)));
+        const transient = isTransientGeminiError(err);
+        if (!transient) {
+          throw formatGeminiError(err);
+        }
+        if (attempt < maxRetriesPerModel) {
+          const jitter = Math.floor(Math.random() * 500);
+          const delayMs = Math.min(10000, 1500 * Math.pow(2, attempt) + jitter);
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
           continue;
         }
-        if (isTransientGeminiError(err)) {
-          break;
-        }
-        throw formatGeminiError(err);
+        // Exhausted retries for this model -> move to next model after a short pause
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        break;
       }
     }
   }
@@ -275,6 +324,9 @@ ${endingInstruction}`;
       store: false,
       system_instruction: SYSTEM_PROMPT,
       input: userPrompt,
+      generation_config: {
+        thinking_level: 'low',
+      },
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -328,6 +380,9 @@ ${params.chunkText}
       store: false,
       system_instruction: SYSTEM_PROMPT,
       input: prompt,
+      generation_config: {
+        thinking_level: 'low',
+      },
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -400,20 +455,7 @@ export async function gradeHandwrittenEssayWithGemini(params: {
   if (params.images.length === 0) {
     throw new Error('Không có ảnh bài làm để AI nhận diện OCR.');
   }
-  const apiKey = process.env['GEMINI_API_KEY']?.trim();
-  if (!apiKey) {
-    throw new Error('Máy chủ chưa cấu hình GEMINI_API_KEY để chạy OCR & AI chấm bài.');
-  }
-
-  const ai = new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      timeout: 45000,
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
+  const ai = getAiClient();
 
   const rubricText =
     params.rubric.length > 0
@@ -454,11 +496,9 @@ YÊU CẦU ĐẦU RA JSON:
     { type: 'text' as const, text: promptText },
   ];
 
-  // Prefer gemini-4-hydrogen for multimodal handwritten OCR + rubric reasoning
-  const models = [FALLBACK_MODEL, PRIMARY_MODEL];
-  let lastError: unknown;
-  for (const model of models) {
-    try {
+  // Prefer gemini-4-hydrogen for multimodal handwritten OCR + rubric reasoning, rotating across all free-tier models
+  return withModelFallback(
+    async (model) => {
       const interaction = await ai.interactions.create({
         model,
         store: false,
@@ -496,14 +536,142 @@ YÊU CẦU ĐẦU RA JSON:
         suggestedFeedback: String(parsed?.suggestedFeedback ?? '').trim(),
         rubricBreakdown: normalizedBreakdown,
       };
-    } catch (err) {
-      lastError = err;
-      if (isTransientGeminiError(err)) {
-        continue;
-      }
-      throw formatGeminiError(err);
-    }
-  }
-  throw formatGeminiError(lastError);
+    },
+    { models: ESSAY_OCR_MODELS, maxRetriesPerModel: 2 },
+  );
 }
 
+const EXPLANATION_SCHEMA = {
+  type: 'object',
+  properties: {
+    explanation: { type: 'string' },
+    statementExplanations: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          label: { type: 'string' },
+          explanation: { type: 'string' },
+        },
+        required: ['label', 'explanation'],
+      },
+    },
+  },
+  required: ['explanation'],
+};
+
+const EXPLANATION_SYSTEM_PROMPT = `Bạn là giáo viên chuyên môn giỏi, có nhiệm vụ viết lời giải thích đáp án CỤ THỂ, SÂU SẮC và DỄ HIỂU bằng tiếng Việt cho học sinh ôn thi.
+
+QUY TẮC BẮT BUỘC:
+1. Giải thích trực tiếp LÝ DO vì sao đáp án đúng lại đúng dựa trên bản chất kiến thức (định nghĩa, định lý, công thức, quy tắc ngữ pháp, cơ chế, mốc sự kiện, hoặc dẫn chứng cụ thể trong đề/tài liệu).
+2. TUYỆT ĐỐI KHÔNG giải thích chung chung hay sáo rỗng (cấm viết kiểu: "Theo tài liệu", "Vì đáp án A đúng", "Căn cứ vào bài học", "Đây là kiến thức cơ bản", "Các đáp án khác không phù hợp").
+3. Với câu hỏi tính toán (Toán/Lý/Hóa/Sinh/Kinh tế...): trình bày từng bước biến đổi rõ ràng bằng LaTeX $...$ từ giả thiết đến đúng kết quả.
+4. Với câu trắc nghiệm (SINGLE_CHOICE, MULTI_CHOICE, TRUE_FALSE): nêu rõ vì sao đáp án đúng chính xác, đồng thời chỉ ra ngắn gọn lỗi sai/bẫy thường gặp ở các phương án sai tiêu biểu.
+5. Với câu TRUE_FALSE_GROUP: ngoài "explanation" tổng hợp ngắn gọn, BẮT BUỘC điền "statementExplanations" cho TỪNG mệnh đề (a, b, c, d) giải thích chính xác vì sao mệnh đề đó Đúng hoặc Sai.
+6. Với câu SHORT_ANSWER_NUMBER: trình bày đầy đủ các bước suy luận/tính toán ra đúng con số kết quả (kèm đơn vị nếu có).
+7. Với câu MATCHING: giải thích ngắn gọn cơ sở ghép đúng từng cặp.
+8. Trình bày súc tích, rõ ý, dễ đọc (khoảng 2-6 câu đối với câu lý thuyết, đầy đủ các bước đối với câu bài tập). Nếu có công thức luôn bọc trong $...$.`;
+
+export interface GenerateExplanationInput {
+  content: string;
+  type: string;
+  subjectName?: string | null;
+  chapter?: string | null;
+  options?: { content: string; isCorrect: boolean }[];
+  statements?: { label: string; content: string; isCorrectTrue: boolean }[];
+  numericConfig?: {
+    correctAnswer: number;
+    answerFormat?: string | null;
+    decimalPlaces?: number | null;
+    tolerance?: number | null;
+    unit?: string | null;
+  } | null;
+  matchingPairs?: { leftItem: string; rightItem: string }[];
+  sourceContext?: string | null;
+}
+
+export interface GenerateExplanationOutput {
+  explanation: string;
+  statementExplanations: { label: string; explanation: string }[];
+}
+
+export async function generateDetailedExplanationWithGemini(
+  params: GenerateExplanationInput,
+): Promise<GenerateExplanationOutput> {
+  const ai = getAiClient();
+
+  let answerDetails = '';
+  if (params.type === 'TRUE_FALSE_GROUP' && params.statements && params.statements.length > 0) {
+    answerDetails =
+      'CÁC MỆNH ĐỀ VÀ ĐÁP ÁN CHUẨN:\n' +
+      params.statements
+        .map((s) => `- Ý ${s.label}): ${s.content} => [${s.isCorrectTrue ? 'ĐÚNG' : 'SAI'}]`)
+        .join('\n');
+  } else if (params.type === 'SHORT_ANSWER_NUMBER' && params.numericConfig) {
+    answerDetails = `ĐÁP ÁN SỐ ĐÚNG: ${params.numericConfig.correctAnswer}${params.numericConfig.unit ? ` ${params.numericConfig.unit}` : ''}${params.numericConfig.answerFormat ? ` (định dạng: ${params.numericConfig.answerFormat})` : ''}`;
+  } else if (params.type === 'MATCHING' && params.matchingPairs && params.matchingPairs.length > 0) {
+    answerDetails =
+      'CÁC CẶP GHÉP ĐÚNG:\n' +
+      params.matchingPairs.map((p) => `- ${p.leftItem} → ${p.rightItem}`).join('\n');
+  } else if (params.options && params.options.length > 0) {
+    answerDetails =
+      'CÁC PHƯƠNG ÁN TRẢ LỜI:\n' +
+      params.options
+        .map(
+          (o, idx) =>
+            `- ${String.fromCharCode(65 + idx)}. ${o.content} ${o.isCorrect ? '[ĐÁP ÁN ĐÚNG]' : '[Sai]'}`,
+        )
+        .join('\n');
+  }
+
+  const contextBlock = params.sourceContext?.trim()
+    ? `\n\nNGỮ CẢNH / TRÍCH ĐOẠN TÀI LIỆU NGUỒN:\n"""\n${params.sourceContext.trim().slice(0, 3500)}\n"""`
+    : '';
+
+  const userPrompt = `${params.subjectName ? `Môn học: ${params.subjectName}\n` : ''}${params.chapter ? `Chương/Chuyên đề: ${params.chapter}\n` : ''}Dạng câu hỏi: ${params.type}
+
+CÂU HỎI:
+${params.content}
+
+${answerDetails}${contextBlock}
+
+Hãy viết giải thích thật chi tiết, chính xác và cụ thể vì sao đáp án đúng lại đúng (và vì sao phương án sai lại sai nếu phù hợp). Tuyệt đối không viết chung chung.`;
+
+  return withModelFallback(async (model) => {
+    const interaction = await ai.interactions.create({
+      model,
+      store: false,
+      system_instruction: EXPLANATION_SYSTEM_PROMPT,
+      input: userPrompt,
+      generation_config: {
+        thinking_level: 'low',
+      },
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: EXPLANATION_SCHEMA,
+      },
+    });
+
+    const parsed = parseJsonResponse(interaction.output_text) as {
+      explanation?: string;
+      statementExplanations?: { label?: string; explanation?: string }[];
+    };
+
+    const explanation = String(parsed?.explanation ?? '').trim();
+    if (!explanation) {
+      throw new Error('AI không trả về nội dung giải thích hợp lệ. Vui lòng thử lại.');
+    }
+
+    const statementExplanations = Array.isArray(parsed?.statementExplanations)
+      ? parsed.statementExplanations
+          .map((item) => ({
+            label: String(item?.label ?? '').trim(),
+            explanation: String(item?.explanation ?? '').trim(),
+          }))
+          .filter((item) => item.label && item.explanation)
+      : [];
+
+    return { explanation, statementExplanations };
+  });
+}

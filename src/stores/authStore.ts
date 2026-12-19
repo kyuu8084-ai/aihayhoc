@@ -39,7 +39,12 @@ const LOCAL_TOKEN_KEY = 'onthi247_local_token';
 
 const readSavedLocalToken = (): string | null => {
   try {
-    return localStorage.getItem(LOCAL_TOKEN_KEY);
+    const raw = localStorage.getItem(LOCAL_TOKEN_KEY)?.trim() ?? '';
+    if (!raw || raw === 'null' || raw === 'undefined' || raw.split('.').length !== 2) {
+      if (raw) localStorage.removeItem(LOCAL_TOKEN_KEY);
+      return null;
+    }
+    return raw;
   } catch {
     return null;
   }
@@ -130,14 +135,16 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       }
       if (fbUser) {
         try {
-          const token = await fbUser.getIdToken();
-          const res = await fetch('/api/auth/me', {
-            headers: { Authorization: `Bearer ${token}` },
-          });
-          if (res.ok) {
-            const data = (await res.json()) as { user: AuthUser };
-            set({ user: data.user, authMode: 'firebase', loading: false, initialized: true });
-            return;
+          const token = (await fbUser.getIdToken())?.trim();
+          if (token && token.split('.').length === 3) {
+            const res = await fetch('/api/auth/me', {
+              headers: { Authorization: `Bearer ${token}` },
+            });
+            if (res.ok) {
+              const data = (await res.json()) as { user: AuthUser };
+              set({ user: data.user, authMode: 'firebase', loading: false, initialized: true });
+              return;
+            }
           }
         } catch (err) {
           console.error('Firebase user sync failed:', err);
@@ -233,13 +240,15 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
   getAuthHeader: async () => {
     const { authMode, sessionToken } = get();
-    if (authMode === 'local' && sessionToken) {
+    if (authMode === 'local' && sessionToken && sessionToken.split('.').length === 2) {
       return `Bearer ${sessionToken}`;
     }
     await auth.authStateReady();
     if (auth.currentUser) {
-      const token = await auth.currentUser.getIdToken();
-      return `Bearer ${token}`;
+      const token = (await auth.currentUser.getIdToken())?.trim();
+      if (token && token.split('.').length === 3) {
+        return `Bearer ${token}`;
+      }
     }
     return null;
   },

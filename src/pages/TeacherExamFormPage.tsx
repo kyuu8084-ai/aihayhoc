@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { ArrowLeft, Plus, ShieldCheck, Sparkles, Trash2 } from 'lucide-react';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { AlertTriangle, ArrowLeft, Plus, Share2, ShieldCheck, Sparkles, Trash2 } from 'lucide-react';
 import { AppShell } from '../components/AppShell';
 import { ExamAiFilePanel, type ExamAiFilePanelHandle } from '../components/ExamAiFilePanel';
 import { MathText } from '../components/MathText';
@@ -50,7 +50,17 @@ const DEFAULT_RUBRIC: EssayCriterionForm[] = [
   { id: 'c3', title: 'Kết luận & trình bày khoa học', maxPoints: 2, description: 'Kết quả cuối cùng đúng đơn vị, chữ viết sạch sẽ' },
 ];
 
+function toDatetimeLocalValue(iso: string | null | undefined): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 export function TeacherExamFormPage() {
+  const { id } = useParams();
+  const isEdit = Boolean(id);
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const { apiFetch } = useAuthStore();
@@ -119,28 +129,138 @@ export function TeacherExamFormPage() {
   const [autoDifficulty, setAutoDifficulty] = useState<'ALL' | 'EASY' | 'MEDIUM' | 'HARD'>('ALL');
 
   const [saving, setSaving] = useState(false);
+  const [loadingExam, setLoadingExam] = useState(isEdit);
+  const [loadError, setLoadError] = useState('');
   const [error, setError] = useState('');
 
+  // Edit-only metadata
+  const [hasPassword, setHasPassword] = useState(false);
+  const [clearPassword, setClearPassword] = useState(false);
+  const [submissionCount, setSubmissionCount] = useState(0);
+  const [examApprovalStatus, setExamApprovalStatus] = useState<string | null>(null);
+
   useEffect(() => {
-    Promise.all([
-      apiFetch('/api/subjects'),
-      apiFetch('/api/classes'),
-      apiFetch('/api/organization/overview').catch(() => null),
-    ]).then(async ([sRes, cRes, oRes]) => {
-      const sData = await sRes.json();
-      const cData = await cRes.json();
-      const subs = sData.subjects ?? [];
-      setSubjects(subs);
-      if (subs.length > 0) setSubjectId(subs[0].id);
-      setClasses(cData.classes ?? []);
-      if (oRes && oRes.ok) {
-        const oData = await oRes.json();
-        if (oData.organization?.id) {
-          setOrgInfo({ id: oData.organization.id, name: oData.organization.name });
+    let active = true;
+    const init = async () => {
+      if (isEdit) setLoadingExam(true);
+      setLoadError('');
+      try {
+        const requests: Promise<Response | null>[] = [
+          apiFetch('/api/subjects'),
+          apiFetch('/api/classes'),
+          apiFetch('/api/organization/overview').catch(() => null),
+        ];
+        if (isEdit && id) {
+          requests.push(apiFetch(`/api/exams/${id}/edit`));
         }
+
+        const [sRes, cRes, oRes, editRes] = await Promise.all(requests);
+        if (!active) return;
+
+        const sData = sRes ? await sRes.json() : {};
+        const cData = cRes ? await cRes.json() : {};
+        const subs = sData.subjects ?? [];
+        setSubjects(subs);
+        setClasses(cData.classes ?? []);
+
+        if (oRes && oRes.ok) {
+          const oData = await oRes.json();
+          if (oData.organization?.id) {
+            setOrgInfo({ id: oData.organization.id, name: oData.organization.name });
+          }
+        }
+
+        if (isEdit && editRes) {
+          const editData = await editRes.json();
+          if (!editRes.ok) {
+            throw new Error(editData.error || 'Không thể tải thông tin đề thi để chỉnh sửa.');
+          }
+          const ex = editData.exam;
+          setExamFormat(ex.examFormat === 'ESSAY' ? 'ESSAY' : 'QUIZ');
+          setTitle(ex.title ?? '');
+          setDescription(ex.description ?? '');
+          setSubjectId(Number(ex.subjectId) || subs[0]?.id || 1);
+          setClassId(ex.classId ? String(ex.classId) : '');
+          setTargetClassIds(Array.isArray(ex.targetClassIds) ? ex.targetClassIds.map(Number) : []);
+          setAccessMode((ex.accessMode as ExamAccessMode) || 'PUBLIC');
+          setExamApprovalStatus(ex.approvalStatus ?? null);
+          setSubmitForApproval(ex.approvalStatus === 'PENDING_APPROVAL');
+          setTfTable(ex.trueFalseScoringTable ?? { ...DEFAULT_TRUE_FALSE_SCORING_TABLE });
+          setDuration(Number(ex.duration) || 45);
+          setMaxAttempts(Number(ex.maxAttempts) || 1);
+          setExamMode((ex.examMode as ExamMode) || 'EXAM');
+          setPracticeConfig(ex.practiceConfig ?? { ...DEFAULT_PRACTICE_CONFIG });
+          setShuffleQuestions(ex.shuffleQuestions !== false);
+          setShuffleOptions(ex.shuffleOptions !== false);
+          setShuffleMode((ex.shuffleMode as ShuffleMode) || 'FULL');
+          setShowResultMode(ex.showResultMode || 'IMMEDIATE');
+          setShowLeaderboard(ex.showLeaderboard !== false);
+          setOpenAt(toDatetimeLocalValue(ex.openAt));
+          setCloseAt(toDatetimeLocalValue(ex.closeAt));
+          setHasPassword(Boolean(ex.hasPassword));
+          setExamPassword('');
+          setClearPassword(false);
+          setProctoringEnabled(Boolean(ex.proctoringEnabled));
+          setProctoringConfig(ex.proctoringConfig ?? { ...DEFAULT_PROCTORING_CONFIG });
+          setEssayPrompt(ex.essayPrompt ?? '');
+          setEssaySampleAnswer(ex.essaySampleAnswer ?? '');
+          setEssayMaxScore(Number(ex.essayMaxScore) || 10);
+          setEssayRubric(
+            Array.isArray(ex.essayRubric) && ex.essayRubric.length > 0
+              ? ex.essayRubric.map((r: EssayCriterionForm, idx: number) => ({
+                  id: r.id || `c${idx + 1}`,
+                  title: r.title ?? '',
+                  maxPoints: Number(r.maxPoints) || 1,
+                  description: r.description ?? '',
+                }))
+              : DEFAULT_RUBRIC,
+          );
+          setIsPublicLibrary(Boolean(ex.isPublicLibrary));
+          if (ex.gradeLevel) setGradeLevel(ex.gradeLevel);
+          if (ex.schoolYear) setSchoolYear(ex.schoolYear);
+          if (ex.textbookPublisher) setTextbookPublisher(ex.textbookPublisher);
+          setSubmissionCount(Number(ex.submissionCount) || 0);
+
+          setSelectedIds(Array.isArray(editData.questionIds) ? editData.questionIds.map(Number) : []);
+          const nextSections: Record<number, string> = {};
+          for (const [qIdStr, sec] of Object.entries(editData.questionSections ?? {})) {
+            if (typeof sec === 'string' && sec.trim()) {
+              nextSections[Number(qIdStr)] = sec;
+            }
+          }
+          setQuestionSections(nextSections);
+          setQuestionGroups(
+            Array.isArray(editData.questionGroups)
+              ? editData.questionGroups.map((g: { title?: string; context?: string | null }) => ({
+                  title: g.title ?? '',
+                  context: g.context ?? '',
+                }))
+              : [],
+          );
+          const nextGroupMap: Record<number, number> = {};
+          for (const [qIdStr, gIdx] of Object.entries(editData.questionGroupMap ?? {})) {
+            if (typeof gIdx === 'number') {
+              nextGroupMap[Number(qIdStr)] = gIdx;
+            }
+          }
+          setQuestionGroupMap(nextGroupMap);
+          setPickMode('MANUAL');
+        } else if (subs.length > 0) {
+          setSubjectId(subs[0].id);
+        }
+      } catch (err) {
+        if (active) {
+          setLoadError(err instanceof Error ? err.message : 'Lỗi tải dữ liệu đề thi.');
+        }
+      } finally {
+        if (active) setLoadingExam(false);
       }
-    });
-  }, [apiFetch]);
+    };
+    void init();
+    return () => {
+      active = false;
+    };
+  }, [apiFetch, id, isEdit]);
 
   const fetchBankQuestions = useCallback(
     async (targetSubjectId: number, resetSelected: boolean) => {
@@ -158,7 +278,7 @@ export function TeacherExamFormPage() {
 
   useEffect(() => {
     if (!subjectId) return;
-    void fetchBankQuestions(subjectId, true);
+    void fetchBankQuestions(subjectId, false);
   }, [fetchBankQuestions, subjectId]);
 
   const handleSavedAiToBank = useCallback(
@@ -238,13 +358,18 @@ export function TeacherExamFormPage() {
         ]),
       );
 
+      const selectedSet = new Set(finalQuestionIds);
       const sectionPayload: Record<string, string> = {};
       for (const [qId, sec] of Object.entries(questionSections)) {
-        if (sec.trim()) sectionPayload[qId] = sec.trim();
+        if (sec.trim() && (pickMode === 'AUTO' || selectedSet.has(Number(qId)))) {
+          sectionPayload[qId] = sec.trim();
+        }
       }
       const groupMapPayload: Record<string, number> = {};
       for (const [qId, gIdx] of Object.entries(questionGroupMap)) {
-        if (gIdx >= 0 && questionGroups[gIdx]) groupMapPayload[qId] = gIdx;
+        if (gIdx >= 0 && questionGroups[gIdx] && (pickMode === 'AUTO' || selectedSet.has(Number(qId)))) {
+          groupMapPayload[qId] = gIdx;
+        }
       }
 
       const payload = {
@@ -254,9 +379,19 @@ export function TeacherExamFormPage() {
         classId: primaryClassNum,
         targetClassIds: mergedTargets.length > 0 ? mergedTargets : null,
         organizationId: orgInfo?.id ?? null,
-        submitForApproval: Boolean(orgInfo && submitForApproval),
+        ...(isEdit
+          ? submitForApproval && examApprovalStatus !== 'PENDING_APPROVAL'
+            ? { submitForApproval: true }
+            : {}
+          : { submitForApproval: Boolean(orgInfo && submitForApproval) }),
         accessMode,
-        examPassword: examPassword.trim() || null,
+        ...(isEdit
+          ? clearPassword
+            ? { clearPassword: true }
+            : examPassword.trim()
+              ? { examPassword: examPassword.trim() }
+              : {}
+          : { examPassword: examPassword.trim() || null }),
         proctoringEnabled: examFormat === 'QUIZ' ? proctoringEnabled : false,
         proctoringConfig: examFormat === 'QUIZ' && proctoringEnabled ? proctoringConfig : undefined,
         examFormat,
@@ -294,34 +429,92 @@ export function TeacherExamFormPage() {
           : {}),
       };
 
-      const res = await apiFetch('/api/exams', {
-        method: 'POST',
+      const res = await apiFetch(isEdit ? `/api/exams/${id}` : '/api/exams', {
+        method: isEdit ? 'PATCH' : 'POST',
         body: JSON.stringify(payload),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Không thể tạo đề thi.');
-      navigate(`/teacher/exams/${data.exam.id}/share`);
+      if (!res.ok) {
+        throw new Error(data.error || (isEdit ? 'Không thể cập nhật đề thi.' : 'Không thể tạo đề thi.'));
+      }
+      navigate(isEdit ? '/teacher/exams' : `/teacher/exams/${data.exam.id}/share`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Lỗi tạo đề thi.');
+      setError(err instanceof Error ? err.message : isEdit ? 'Lỗi cập nhật đề thi.' : 'Lỗi tạo đề thi.');
     } finally {
       setSaving(false);
     }
   };
 
+  if (loadingExam) {
+    return (
+      <AppShell title="Chỉnh sửa đề thi" breadcrumb="Đề thi / Chỉnh sửa đề">
+        <div className="h-96 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 animate-pulse" />
+      </AppShell>
+    );
+  }
+
+  if (loadError) {
+    return (
+      <AppShell
+        title="Chỉnh sửa đề thi"
+        breadcrumb="Đề thi / Chỉnh sửa đề"
+        action={
+          <Link
+            to="/teacher/exams"
+            className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white"
+          >
+            <ArrowLeft className="w-4 h-4" aria-hidden="true" />
+            <span>Quay lại</span>
+          </Link>
+        }
+      >
+        <div role="alert" className="p-5 rounded-xl bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 text-sm text-red-700 dark:text-red-300 space-y-2">
+          <p>{loadError}</p>
+          <Link to="/teacher/exams" className="inline-block font-semibold underline">
+            Quay lại danh sách đề thi
+          </Link>
+        </div>
+      </AppShell>
+    );
+  }
+
   return (
     <AppShell
-      title="Tạo đề thi mới"
-      breadcrumb="Đề thi / Thiết lập đề"
+      title={isEdit ? 'Chỉnh sửa đề thi' : 'Tạo đề thi mới'}
+      breadcrumb={isEdit ? 'Đề thi / Chỉnh sửa đề' : 'Đề thi / Thiết lập đề'}
       action={
-        <Link
-          to="/teacher/exams"
-          className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white"
-        >
-          <ArrowLeft className="w-4 h-4" aria-hidden="true" />
-          <span>Quay lại</span>
-        </Link>
+        <div className="flex items-center gap-3">
+          {isEdit && id && (
+            <Link
+              to={`/teacher/exams/${id}/share`}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50/70 dark:bg-blue-950/30 text-blue-800 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/40 text-xs font-semibold"
+            >
+              <Share2 className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Chia sẻ link</span>
+            </Link>
+          )}
+          <Link
+            to="/teacher/exams"
+            className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white"
+          >
+            <ArrowLeft className="w-4 h-4" aria-hidden="true" />
+            <span>Quay lại</span>
+          </Link>
+        </div>
       }
     >
+      {isEdit && submissionCount > 0 && (
+        <div
+          role="status"
+          className="mb-5 p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/35 border border-amber-200 dark:border-amber-900 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5"
+        >
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+          <span>
+            Đề thi này đã có <strong className="font-mono">{submissionCount}</strong> bài nộp. Bạn vẫn có thể cập nhật tên, thời gian đóng đề và cấu hình; nếu thay đổi câu hỏi, hãy lưu ý việc đối chiếu kết quả cũ.
+          </span>
+        </div>
+      )}
+
       <form onSubmit={handleSubmit} className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Left: Exam Configuration */}
         <div className="lg:col-span-5 p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
@@ -398,7 +591,15 @@ export function TeacherExamFormPage() {
               <select
                 id="ex-subject"
                 value={subjectId}
-                onChange={(e) => setSubjectId(Number(e.target.value))}
+                onChange={(e) => {
+                  const nextSubjectId = Number(e.target.value);
+                  if (nextSubjectId !== subjectId) {
+                    setSubjectId(nextSubjectId);
+                    setSelectedIds([]);
+                    setQuestionSections({});
+                    setQuestionGroupMap({});
+                  }
+                }}
                 className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
               >
                 {subjects.map((s) => (
@@ -760,16 +961,33 @@ export function TeacherExamFormPage() {
 
                 <div>
                   <label htmlFor="ex-password" className="block text-[11px] font-semibold mb-1">
-                    Mật khẩu vào thi (bỏ trống nếu không khóa)
+                    {isEdit && hasPassword
+                      ? 'Mật khẩu mới (để trống nếu giữ nguyên mật khẩu cũ)'
+                      : 'Mật khẩu vào thi (bỏ trống nếu không khóa)'}
                   </label>
                   <input
                     id="ex-password"
                     type="text"
                     value={examPassword}
+                    disabled={isEdit && clearPassword}
                     onChange={(e) => setExamPassword(e.target.value)}
-                    placeholder="VD: 247PRO"
-                    className="w-full px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono"
+                    placeholder={isEdit && hasPassword ? 'Đang có mật khẩu bảo vệ' : 'VD: 247PRO'}
+                    className="w-full px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono disabled:opacity-50"
                   />
+                  {isEdit && hasPassword && (
+                    <label className="mt-1.5 flex items-center gap-2 text-[11px] text-amber-900 dark:text-amber-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={clearPassword}
+                        onChange={(e) => {
+                          setClearPassword(e.target.checked);
+                          if (e.target.checked) setExamPassword('');
+                        }}
+                        className="accent-amber-700"
+                      />
+                      <span>Gỡ mật khẩu vào thi</span>
+                    </label>
+                  )}
                 </div>
 
                 <label className="flex items-center gap-2 text-xs font-semibold cursor-pointer">
@@ -971,7 +1189,13 @@ export function TeacherExamFormPage() {
             disabled={saving}
             className="w-full py-2.5 px-4 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-sm font-semibold disabled:opacity-60"
           >
-            {saving ? 'Đang xuất bản đề thi...' : 'Tạo & Giao đề thi'}
+            {saving
+              ? isEdit
+                ? 'Đang lưu thay đổi...'
+                : 'Đang xuất bản đề thi...'
+              : isEdit
+                ? 'Lưu thay đổi đề thi'
+                : 'Tạo & Giao đề thi'}
           </button>
         </div>
 

@@ -137,6 +137,17 @@ const createExamSchema = z.object({
     .optional(),
 });
 
+const updateExamSchema = createExamSchema.partial().extend({
+  clearPassword: z.boolean().optional(),
+});
+
+function parseOptionalDate(value: string | null | undefined): Date | null | 'INVALID' {
+  if (!value) return null;
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return 'INVALID';
+  return parsed;
+}
+
 async function verifySubmissionAccess(
   req: AuthRequest,
   sub: typeof submissions.$inferSelect,
@@ -556,6 +567,421 @@ router.post('/exams', requireAuth, requireRole('TEACHER', 'ADMIN'), async (req: 
   } catch (error) {
     console.error('Create exam error:', error);
     res.status(500).json({ error: 'Không thể tạo đề thi.' });
+  }
+});
+
+router.get('/exams/:id/edit', requireAuth, requireRole('TEACHER', 'ADMIN'), async (req: AuthRequest, res) => {
+  try {
+    const id = Number(req.params['id']);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'ID đề thi không hợp lệ.' });
+      return;
+    }
+
+    const [exam] = await db.select().from(exams).where(eq(exams.id, id)).limit(1);
+    if (!exam) {
+      res.status(404).json({ error: 'Không tìm thấy đề thi.' });
+      return;
+    }
+    if (req.currentUser!.role !== 'ADMIN' && exam.teacherId !== req.currentUser!.id) {
+      res.status(403).json({ error: 'Bạn không có quyền chỉnh sửa đề thi này.' });
+      return;
+    }
+
+    const [eqRows, grpRows, subCountRow, essayCountRow] = await Promise.all([
+      db.select().from(examQuestions).where(eq(examQuestions.examId, id)),
+      db.select().from(questionGroups).where(eq(questionGroups.examId, id)),
+      db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(submissions)
+        .where(and(eq(submissions.examId, id), eq(submissions.status, 'SUBMITTED'))),
+      db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(essaySubmissions)
+        .where(eq(essaySubmissions.examId, id)),
+    ]);
+
+    const sortedGroups = [...grpRows].sort((a, b) => a.order - b.order);
+    const groupIdToIndex = new Map(sortedGroups.map((g, idx) => [g.id, idx]));
+
+    const sortedEq = [...eqRows].sort((a, b) => a.order - b.order);
+    const questionIds = sortedEq.map((row) => row.questionId);
+    const questionSections: Record<string, string> = {};
+    const questionGroupMap: Record<string, number> = {};
+
+    for (const row of sortedEq) {
+      if (row.section) {
+        questionSections[String(row.questionId)] = row.section;
+      }
+      if (row.groupId !== null && groupIdToIndex.has(row.groupId)) {
+        questionGroupMap[String(row.questionId)] = groupIdToIndex.get(row.groupId)!;
+      }
+    }
+
+    const { examPasswordHash, ...safeExam } = exam;
+    const submissionCount =
+      exam.examFormat === 'ESSAY'
+        ? essayCountRow[0]?.count ?? 0
+        : subCountRow[0]?.count ?? 0;
+
+    res.json({
+      exam: {
+        ...safeExam,
+        hasPassword: Boolean(examPasswordHash),
+        proctoringConfig: normalizeProctoringConfig(exam.proctoringConfig),
+        practiceConfig: normalizePracticeConfig(exam.practiceConfig),
+        trueFalseScoringTable: normalizeTrueFalseScoringTable(exam.trueFalseScoringTable),
+        submissionCount,
+      },
+      questionIds,
+      questionSections,
+      questionGroups: sortedGroups.map((g) => ({
+        title: g.title,
+        context: g.context ?? '',
+      })),
+      questionGroupMap,
+    });
+  } catch (error) {
+    console.error('Load exam for edit error:', error);
+    res.status(500).json({ error: 'Không thể tải dữ liệu đề thi để chỉnh sửa.' });
+  }
+});
+
+router.patch('/exams/:id', requireAuth, requireRole('TEACHER', 'ADMIN'), async (req: AuthRequest, res) => {
+  try {
+    const id = Number(req.params['id']);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'ID đề thi không hợp lệ.' });
+      return;
+    }
+
+    const [existing] = await db.select().from(exams).where(eq(exams.id, id)).limit(1);
+    if (!existing) {
+      res.status(404).json({ error: 'Không tìm thấy đề thi.' });
+      return;
+    }
+    if (req.currentUser!.role !== 'ADMIN' && existing.teacherId !== req.currentUser!.id) {
+      res.status(403).json({ error: 'Bạn không có quyền chỉnh sửa đề thi này.' });
+      return;
+    }
+
+    const parsed = updateExamSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Dữ liệu cập nhật không hợp lệ.' });
+      return;
+    }
+
+    const data = parsed.data;
+    const resolvedExamFormat = data.examFormat ?? existing.examFormat;
+    const resolvedSubjectId = data.subjectId ?? existing.subjectId;
+
+    if (data.subjectId !== undefined && data.subjectId !== existing.subjectId) {
+      const [subjectRow] = await db
+        .select({ id: subjects.id })
+        .from(subjects)
+        .where(eq(subjects.id, data.subjectId))
+        .limit(1);
+      if (!subjectRow) {
+        res.status(400).json({ error: 'Môn học không tồn tại.' });
+        return;
+      }
+    }
+
+    const resolvedOpenAt =
+      data.openAt === undefined ? existing.openAt : parseOptionalDate(data.openAt);
+    const resolvedCloseAt =
+      data.closeAt === undefined ? existing.closeAt : parseOptionalDate(data.closeAt);
+
+    if (resolvedOpenAt === 'INVALID' || resolvedCloseAt === 'INVALID') {
+      res.status(400).json({ error: 'Định dạng thời gian mở/đóng đề không hợp lệ.' });
+      return;
+    }
+    if (resolvedOpenAt && resolvedCloseAt && resolvedOpenAt >= resolvedCloseAt) {
+      res.status(400).json({ error: 'Thời gian đóng đề phải sau thời gian mở đề.' });
+      return;
+    }
+
+    const resolvedTargetClassIds =
+      data.targetClassIds === undefined
+        ? existing.targetClassIds
+        : data.targetClassIds && data.targetClassIds.length > 0
+          ? Array.from(new Set(data.targetClassIds))
+          : null;
+    const resolvedClassId =
+      data.classId === undefined
+        ? existing.classId
+        : data.classId ?? (resolvedTargetClassIds?.[0] ?? null);
+    const resolvedAccessMode = data.accessMode ?? existing.accessMode;
+
+    if (
+      resolvedAccessMode === 'CLASS_ONLY' &&
+      !resolvedClassId &&
+      (!resolvedTargetClassIds || resolvedTargetClassIds.length === 0)
+    ) {
+      res.status(400).json({ error: 'Vui lòng chọn lớp học khi đặt quyền truy cập theo lớp.' });
+      return;
+    }
+
+    const resolvedEssayPrompt =
+      data.essayPrompt === undefined ? existing.essayPrompt : data.essayPrompt?.trim() || null;
+
+    let shouldReplaceQuestions = false;
+    let nextQuestionIds: number[] = [];
+
+    if (resolvedExamFormat === 'QUIZ') {
+      if (data.questionIds !== undefined) {
+        shouldReplaceQuestions = true;
+        const uniqueIds = Array.from(new Set(data.questionIds));
+        if (uniqueIds.length === 0) {
+          res.status(400).json({ error: 'Vui lòng chọn ít nhất 1 câu hỏi cho đề thi trắc nghiệm.' });
+          return;
+        }
+        const foundQuestions = await db
+          .select({ id: questions.id })
+          .from(questions)
+          .where(inArray(questions.id, uniqueIds));
+        const foundSet = new Set(foundQuestions.map((q) => q.id));
+        const missing = uniqueIds.filter((qId) => !foundSet.has(qId));
+        if (missing.length > 0) {
+          res.status(400).json({ error: `Một số câu hỏi không còn tồn tại trong ngân hàng (#${missing.slice(0, 3).join(', #')}).` });
+          return;
+        }
+        nextQuestionIds = uniqueIds;
+      } else if (data.autoCriteria) {
+        shouldReplaceQuestions = true;
+        const filters = [eq(questions.subjectId, resolvedSubjectId)];
+        if (data.autoCriteria.difficulty && data.autoCriteria.difficulty !== 'ALL') {
+          filters.push(eq(questions.difficulty, data.autoCriteria.difficulty));
+        }
+        if (data.autoCriteria.chapter?.trim()) {
+          filters.push(eq(questions.chapter, data.autoCriteria.chapter.trim()));
+        }
+        const candidates = await db
+          .select({ id: questions.id })
+          .from(questions)
+          .where(and(...filters));
+
+        if (candidates.length === 0) {
+          res.status(400).json({ error: 'Không có câu hỏi nào phù hợp tiêu chí lọc trong ngân hàng.' });
+          return;
+        }
+
+        nextQuestionIds = shuffleArray(candidates.map((c) => c.id)).slice(0, data.autoCriteria.count);
+      } else if (existing.examFormat === 'ESSAY') {
+        res.status(400).json({ error: 'Vui lòng chọn ít nhất 1 câu hỏi khi chuyển từ Tự luận sang Trắc nghiệm.' });
+        return;
+      }
+    } else if (!resolvedEssayPrompt) {
+      res.status(400).json({ error: 'Vui lòng nhập đề bài cho bài thi tự luận.' });
+      return;
+    }
+
+    let nextPasswordHash = existing.examPasswordHash;
+    if (data.clearPassword === true) {
+      nextPasswordHash = null;
+    } else if (typeof data.examPassword === 'string' && data.examPassword.trim().length > 0) {
+      nextPasswordHash = hashPassword(data.examPassword.trim());
+    }
+
+    const nextProctoringEnabled =
+      resolvedExamFormat === 'QUIZ'
+        ? data.proctoringEnabled ?? existing.proctoringEnabled
+        : false;
+    const nextProctoringConfig =
+      data.proctoringConfig !== undefined
+        ? normalizeProctoringConfig(data.proctoringConfig ?? undefined)
+        : normalizeProctoringConfig(existing.proctoringConfig);
+    const nextScoringTable =
+      data.trueFalseScoringTable !== undefined
+        ? normalizeTrueFalseScoringTable(data.trueFalseScoringTable ?? undefined)
+        : normalizeTrueFalseScoringTable(existing.trueFalseScoringTable);
+    const nextPracticeConfig =
+      data.practiceConfig !== undefined
+        ? normalizePracticeConfig(data.practiceConfig ?? undefined)
+        : normalizePracticeConfig(existing.practiceConfig);
+    const nextApprovalStatus =
+      data.submitForApproval === true ? 'PENDING_APPROVAL' : existing.approvalStatus;
+
+    const updated = await db.transaction(async (tx) => {
+      if (resolvedExamFormat === 'QUIZ' && shouldReplaceQuestions) {
+        await tx.delete(examQuestions).where(eq(examQuestions.examId, id));
+        await tx.delete(questionGroups).where(eq(questionGroups.examId, id));
+
+        const insertedGroupIds: number[] = [];
+        if (data.questionGroups && data.questionGroups.length > 0) {
+          const gRows = await tx
+            .insert(questionGroups)
+            .values(
+              data.questionGroups.map((g, idx) => ({
+                examId: id,
+                title: g.title,
+                context: g.context || null,
+                order: idx,
+              })),
+            )
+            .returning();
+          gRows.forEach((gr) => insertedGroupIds.push(gr.id));
+        }
+
+        await tx.insert(examQuestions).values(
+          nextQuestionIds.map((qId, idx) => {
+            const gIdx = data.questionGroupMap?.[String(qId)];
+            const groupId =
+              gIdx !== undefined && insertedGroupIds[gIdx] !== undefined
+                ? insertedGroupIds[gIdx]
+                : null;
+            return {
+              examId: id,
+              questionId: qId,
+              order: idx,
+              points: 1,
+              section: data.questionSections?.[String(qId)]?.trim() || null,
+              groupId,
+            };
+          }),
+        );
+      } else if (
+        resolvedExamFormat === 'QUIZ' &&
+        (data.questionGroups !== undefined ||
+          data.questionSections !== undefined ||
+          data.questionGroupMap !== undefined)
+      ) {
+        const currentEq = await tx.select().from(examQuestions).where(eq(examQuestions.examId, id));
+        const sortedCurrentEq = [...currentEq].sort((a, b) => a.order - b.order);
+        await tx.delete(examQuestions).where(eq(examQuestions.examId, id));
+        await tx.delete(questionGroups).where(eq(questionGroups.examId, id));
+
+        const insertedGroupIds: number[] = [];
+        if (data.questionGroups && data.questionGroups.length > 0) {
+          const gRows = await tx
+            .insert(questionGroups)
+            .values(
+              data.questionGroups.map((g, idx) => ({
+                examId: id,
+                title: g.title,
+                context: g.context || null,
+                order: idx,
+              })),
+            )
+            .returning();
+          gRows.forEach((gr) => insertedGroupIds.push(gr.id));
+        }
+
+        if (sortedCurrentEq.length > 0) {
+          await tx.insert(examQuestions).values(
+            sortedCurrentEq.map((row, idx) => {
+              const qId = row.questionId;
+              const gIdx = data.questionGroupMap?.[String(qId)];
+              const groupId =
+                gIdx !== undefined && insertedGroupIds[gIdx] !== undefined
+                  ? insertedGroupIds[gIdx]
+                  : null;
+              return {
+                examId: id,
+                questionId: qId,
+                order: idx,
+                points: row.points,
+                section:
+                  data.questionSections !== undefined
+                    ? data.questionSections[String(qId)]?.trim() || null
+                    : row.section,
+                groupId: data.questionGroups !== undefined ? groupId : row.groupId,
+              };
+            }),
+          );
+        }
+      }
+
+      const [examRow] = await tx
+        .update(exams)
+        .set({
+          title: data.title ?? existing.title,
+          description:
+            data.description === undefined ? existing.description : data.description || null,
+          subjectId: resolvedSubjectId,
+          classId: resolvedClassId,
+          targetClassIds: resolvedTargetClassIds,
+          organizationId:
+            data.organizationId === undefined ? existing.organizationId : data.organizationId ?? null,
+          approvalStatus: nextApprovalStatus,
+          accessMode: resolvedAccessMode,
+          examPasswordHash: nextPasswordHash,
+          proctoringEnabled: nextProctoringEnabled,
+          proctoringConfig: nextProctoringConfig,
+          examFormat: resolvedExamFormat,
+          essayPrompt: resolvedExamFormat === 'ESSAY' ? resolvedEssayPrompt : null,
+          essayAttachmentUrl:
+            resolvedExamFormat === 'ESSAY'
+              ? data.essayAttachmentUrl === undefined
+                ? existing.essayAttachmentUrl
+                : data.essayAttachmentUrl || null
+              : null,
+          essaySampleAnswer:
+            resolvedExamFormat === 'ESSAY'
+              ? data.essaySampleAnswer === undefined
+                ? existing.essaySampleAnswer
+                : data.essaySampleAnswer || null
+              : null,
+          essayRubric:
+            resolvedExamFormat === 'ESSAY'
+              ? data.essayRubric === undefined
+                ? existing.essayRubric
+                : data.essayRubric ?? null
+              : null,
+          essayMaxScore:
+            resolvedExamFormat === 'ESSAY'
+              ? data.essayMaxScore ?? existing.essayMaxScore
+              : existing.essayMaxScore,
+          trueFalseScoringTable: nextScoringTable,
+          duration: data.duration ?? existing.duration,
+          totalQuestions:
+            resolvedExamFormat === 'ESSAY'
+              ? 1
+              : shouldReplaceQuestions
+                ? nextQuestionIds.length
+                : existing.totalQuestions,
+          shuffleQuestions: data.shuffleQuestions ?? existing.shuffleQuestions,
+          shuffleOptions: data.shuffleOptions ?? existing.shuffleOptions,
+          shuffleMode: data.shuffleMode ?? existing.shuffleMode,
+          showResultMode: data.showResultMode ?? existing.showResultMode,
+          showLeaderboard: data.showLeaderboard ?? existing.showLeaderboard,
+          maxAttempts: data.maxAttempts ?? existing.maxAttempts,
+          examMode: resolvedExamFormat === 'ESSAY' ? 'EXAM' : data.examMode ?? existing.examMode,
+          practiceConfig: nextPracticeConfig,
+          isPublicLibrary: data.isPublicLibrary ?? existing.isPublicLibrary,
+          gradeLevel:
+            data.gradeLevel === undefined ? existing.gradeLevel : data.gradeLevel || null,
+          schoolYear:
+            data.schoolYear === undefined ? existing.schoolYear : data.schoolYear || null,
+          textbookPublisher:
+            data.textbookPublisher === undefined
+              ? existing.textbookPublisher
+              : data.textbookPublisher || null,
+          sourceAttribution:
+            data.sourceAttribution === undefined
+              ? existing.sourceAttribution
+              : data.sourceAttribution || null,
+          openAt: resolvedOpenAt,
+          closeAt: resolvedCloseAt,
+        })
+        .where(eq(exams.id, id))
+        .returning();
+
+      await tx.insert(activityLogs).values({
+        userId: req.currentUser!.id,
+        userEmail: req.currentUser!.email,
+        action: 'UPDATE_EXAM',
+        detail: `Cập nhật đề ${resolvedExamFormat === 'ESSAY' ? 'tự luận' : 'thi'} "${examRow.title}" (ID #${examRow.id})`,
+      });
+
+      const { examPasswordHash: _hidden, ...safeUpdated } = examRow;
+      return { ...safeUpdated, hasPassword: Boolean(_hidden) };
+    });
+
+    res.json({ exam: updated });
+  } catch (error) {
+    console.error('Update exam error:', error);
+    res.status(500).json({ error: 'Không thể cập nhật đề thi.' });
   }
 });
 

@@ -56,19 +56,6 @@ export function AuthPage({ mode }: AuthPageProps) {
     }
   };
 
-  const handleDemoLogin = async (demoEmail: string, demoPassword: string) => {
-    setError('');
-    setSubmitting(true);
-    try {
-      const user = await loginWithEmail(demoEmail, demoPassword);
-      redirectByRole(user.role);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Đăng nhập tài khoản mẫu thất bại.');
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
   const handleGoogleLogin = async () => {
     setError('');
     setSubmitting(true);
@@ -245,40 +232,6 @@ export function AuthPage({ mode }: AuthPageProps) {
           >
             Tiếp tục với Google
           </button>
-
-          {mode === 'login' && (
-            <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2">
-              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                Trải nghiệm nhanh với dữ liệu mẫu:
-              </p>
-              <div className="grid grid-cols-3 gap-2">
-                <button
-                  type="button"
-                  disabled={submitting}
-                  onClick={() => handleDemoLogin('hocsinh@onthi247.vn', 'OnThi247@2026')}
-                  className="py-2 px-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium transition-colors"
-                >
-                  Học sinh
-                </button>
-                <button
-                  type="button"
-                  disabled={submitting}
-                  onClick={() => handleDemoLogin('giaovien@onthi247.vn', 'OnThi247@2026')}
-                  className="py-2 px-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium transition-colors"
-                >
-                  Giáo viên
-                </button>
-                <button
-                  type="button"
-                  disabled={submitting}
-                  onClick={() => handleDemoLogin('phuhuynh@onthi247.vn', 'OnThi247@2026')}
-                  className="py-2 px-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium transition-colors"
-                >
-                  Phụ huynh
-                </button>
-              </div>
-            </div>
-          )}
 
           <p className="text-center text-sm text-slate-600 dark:text-slate-400">
             {mode === 'login' ? (

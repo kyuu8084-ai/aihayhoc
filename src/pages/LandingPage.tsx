@@ -72,12 +72,6 @@ export function LandingPage() {
                 <span>{user ? 'Mở bảng điều khiển' : 'Bắt đầu miễn phí'}</span>
                 <ArrowRight className="w-4 h-4" aria-hidden="true" />
               </Link>
-              <Link
-                to="/login"
-                className="inline-flex items-center gap-2 px-6 py-3 text-sm font-semibold text-slate-800 dark:text-slate-100 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
-              >
-                Dùng thử tài khoản mẫu
-              </Link>
             </div>
           </div>
 

@@ -1,6 +1,6 @@
 import { useEffect, useState, type ChangeEvent, type FormEvent, type MouseEvent } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { ArrowLeft, MapPin, Plus, Trash2, Upload } from 'lucide-react';
+import { ArrowLeft, Loader2, MapPin, Plus, Sparkles, Trash2, Upload } from 'lucide-react';
 import { AppShell } from '../components/AppShell';
 import { MathText } from '../components/MathText';
 import { ResilientImage } from '../components/ResilientImage';
@@ -96,6 +96,7 @@ export function TeacherQuestionFormPage() {
   const [uploading, setUploading] = useState(false);
   const [uploadingBase, setUploadingBase] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [generatingExplanation, setGeneratingExplanation] = useState(false);
   const [error, setError] = useState('');
 
   useEffect(() => {
@@ -887,15 +888,112 @@ export function TeacherQuestionFormPage() {
           </div>
 
           <div>
-            <label htmlFor="q-explanation" className="block text-xs font-semibold mb-1.5">
-              Giải thích đáp án chung (hiển thị khi xem lại bài hoặc trả lời đúng)
-            </label>
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+              <label htmlFor="q-explanation" className="block text-xs font-semibold">
+                Giải thích đáp án chung (hiển thị khi xem lại bài hoặc trả lời đúng)
+              </label>
+              <button
+                type="button"
+                disabled={generatingExplanation || !content.trim()}
+                onClick={async () => {
+                  setError('');
+                  setGeneratingExplanation(true);
+                  try {
+                    const subjectName = subjects.find((s) => s.id === subjectId)?.name || null;
+                    const numericParsed =
+                      type === 'SHORT_ANSWER_NUMBER' ? parseNumericAnswer(correctAnswerInput) : null;
+                    const res = await apiFetch('/api/questions/explain-draft', {
+                      method: 'POST',
+                      body: JSON.stringify({
+                        content: content.trim(),
+                        type,
+                        subjectName,
+                        chapter: chapter.trim() || null,
+                        options:
+                          type === 'SINGLE_CHOICE' ||
+                          type === 'MULTI_CHOICE' ||
+                          type === 'TRUE_FALSE' ||
+                          type === 'FILL_BLANK'
+                            ? options
+                                .filter((o) => o.content.trim().length > 0)
+                                .map((o) => ({ content: o.content.trim(), isCorrect: o.isCorrect }))
+                            : undefined,
+                        statements:
+                          type === 'TRUE_FALSE_GROUP'
+                            ? statements
+                                .filter((s) => s.content.trim().length > 0)
+                                .map((s) => ({
+                                  label: s.label,
+                                  content: s.content.trim(),
+                                  isCorrectTrue: s.isCorrectTrue,
+                                }))
+                            : undefined,
+                        numericConfig:
+                          type === 'SHORT_ANSWER_NUMBER' &&
+                          numericParsed !== null &&
+                          Number.isFinite(numericParsed)
+                            ? {
+                                correctAnswer: numericParsed,
+                                answerFormat,
+                                decimalPlaces: decimalPlacesInput ? Number(decimalPlacesInput) : null,
+                                tolerance: toleranceInput ? Number(toleranceInput) : null,
+                                unit: unitInput.trim() || null,
+                              }
+                            : undefined,
+                        matchingPairs:
+                          type === 'MATCHING'
+                            ? matchingPairs
+                                .filter((p) => p.leftItem.trim() && p.rightItem.trim())
+                                .map((p) => ({
+                                  leftItem: p.leftItem.trim(),
+                                  rightItem: p.rightItem.trim(),
+                                }))
+                            : undefined,
+                      }),
+                    });
+                    const data = await res.json();
+                    if (!res.ok) throw new Error(data.error || 'Không thể tạo giải thích đáp án bằng AI.');
+                    if (data.explanation) setExplanation(data.explanation);
+                    if (
+                      type === 'TRUE_FALSE_GROUP' &&
+                      Array.isArray(data.statementExplanations) &&
+                      data.statementExplanations.length > 0
+                    ) {
+                      const map = new Map<string, string>(
+                        data.statementExplanations.map((item: { label: string; explanation: string }) => [
+                          item.label.toLowerCase(),
+                          item.explanation,
+                        ]),
+                      );
+                      setStatements((prev) =>
+                        prev.map((s) => ({
+                          ...s,
+                          explanation: map.get(s.label.toLowerCase()) || s.explanation,
+                        })),
+                      );
+                    }
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : 'Lỗi tạo giải thích đáp án.');
+                  } finally {
+                    setGeneratingExplanation(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 text-xs font-semibold hover:bg-blue-100 dark:hover:bg-blue-900/50 disabled:opacity-50"
+              >
+                {generatingExplanation ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+                )}
+                <span>{generatingExplanation ? 'Đang viết giải thích...' : 'AI giải thích chi tiết'}</span>
+              </button>
+            </div>
             <textarea
               id="q-explanation"
-              rows={3}
+              rows={4}
               value={explanation}
               onChange={(e) => setExplanation(e.target.value)}
-              placeholder="Hướng dẫn giải chi tiết..."
+              placeholder="Hướng dẫn giải chi tiết lý do đáp án đúng..."
               className="w-full px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
             />
           </div>

@@ -253,6 +253,14 @@ export default function App() {
         }
       />
       <Route
+        path="/teacher/exams/:id/edit"
+        element={
+          <ProtectedRoute allowedRoles={['TEACHER', 'ADMIN']}>
+            <TeacherExamFormPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
         path="/teacher/exams/:id/share"
         element={
           <ProtectedRoute allowedRoles={['TEACHER', 'ADMIN']}>

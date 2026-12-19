@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { BarChart3, Eye, FilePenLine, Layers, Plus, Share2, Sparkles, Trash2 } from 'lucide-react';
+import { BarChart3, Eye, FilePenLine, Layers, Pencil, Plus, Share2, Sparkles, Trash2 } from 'lucide-react';
 import { AppShell } from '../components/AppShell';
 import {
   formatAccessMode,
@@ -240,6 +240,14 @@ export function TeacherExamsPage() {
                         <span>Mã đề trộn</span>
                       </Link>
                     )}
+
+                    <Link
+                      to={`/teacher/exams/${exam.id}/edit`}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold"
+                    >
+                      <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Chỉnh sửa</span>
+                    </Link>
 
                     <Link
                       to={`/teacher/exams/${exam.id}/share`}

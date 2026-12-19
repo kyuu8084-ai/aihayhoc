@@ -12,6 +12,7 @@ import {
   activityLogs,
   generatedBatches,
   generatedQuestions,
+  matchingPairs,
   options,
   questions,
   subjects,
@@ -20,7 +21,9 @@ import {
 } from '../db/schema.ts';
 import {
   extractTextFromScannedPdfWithGemini,
+  generateDetailedExplanationWithGemini,
   generateQuestionsFromChunk,
+  isTransientGeminiError,
   regenerateSingleQuestionFromChunk,
 } from '../lib/gemini.ts';
 import { requireAuth, requireRole, type AuthRequest } from '../middleware/auth.ts';
@@ -192,6 +195,455 @@ async function extractTextFromDocumentBuffer(
 }
 
 const MAX_AUTO_QUESTIONS = 1000;
+const INTER_CHUNK_DELAY_MS = 600;
+const RETRY_PASS_COOLDOWN_MS = 4000;
+const activeBatchJobs = new Set<number>();
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function computeResumeChunkIndices(
+  planLength: number,
+  config: GeneratedBatchConfig,
+  progressMessage: string | null,
+): { targetIndices: number[]; priorCompleted: Set<number> } {
+  if (Array.isArray(config.failedChunkIndices) && config.failedChunkIndices.length > 0) {
+    const validFailed = Array.from(
+      new Set(
+        config.failedChunkIndices.filter(
+          (idx) => Number.isInteger(idx) && idx >= 0 && idx < planLength,
+        ),
+      ),
+    ).sort((a, b) => a - b);
+    const priorCompleted = new Set(
+      (config.completedChunkIndices ?? []).filter(
+        (idx) => Number.isInteger(idx) && idx >= 0 && idx < planLength && !validFailed.includes(idx),
+      ),
+    );
+    if (validFailed.length > 0) {
+      return { targetIndices: validFailed, priorCompleted };
+    }
+  }
+
+  if (Array.isArray(config.completedChunkIndices) && config.completedChunkIndices.length > 0) {
+    const completed = new Set(
+      config.completedChunkIndices.filter(
+        (idx) => Number.isInteger(idx) && idx >= 0 && idx < planLength,
+      ),
+    );
+    const remaining: number[] = [];
+    for (let i = 0; i < planLength; i++) {
+      if (!completed.has(i)) remaining.push(i);
+    }
+    if (remaining.length > 0) {
+      return { targetIndices: remaining, priorCompleted: completed };
+    }
+    return { targetIndices: [], priorCompleted: completed };
+  }
+
+  // Legacy batches created before chunk tracking: infer resume point from progressMessage (e.g. "phần 4/25")
+  const match = progressMessage?.match(/phần\s+(\d+)\s*\/\s*(\d+)/i);
+  if (match) {
+    const stoppedPart = Number(match[1]);
+    if (Number.isFinite(stoppedPart) && stoppedPart >= 1) {
+      const startIdx = Math.min(planLength - 1, Math.max(0, stoppedPart - 1));
+      const priorCompleted = new Set<number>();
+      for (let i = 0; i < startIdx; i++) priorCompleted.add(i);
+      const remaining: number[] = [];
+      for (let i = startIdx; i < planLength; i++) remaining.push(i);
+      return { targetIndices: remaining, priorCompleted };
+    }
+  }
+
+  // Default: run all chunks
+  const allIndices: number[] = [];
+  for (let i = 0; i < planLength; i++) allIndices.push(i);
+  return { targetIndices: allIndices, priorCompleted: new Set<number>() };
+}
+
+async function persistBatchProgress(params: {
+  batchId: number;
+  config: GeneratedBatchConfig;
+  progressMessage: string;
+  completedSet: Set<number>;
+  failedList: number[];
+  totalChunks: number;
+  usedOcr: boolean;
+}): Promise<void> {
+  const nextConfig: GeneratedBatchConfig = {
+    ...params.config,
+    completedChunkIndices: Array.from(params.completedSet).sort((a, b) => a - b),
+    failedChunkIndices: Array.from(new Set(params.failedList)).sort((a, b) => a - b),
+    totalChunks: params.totalChunks,
+    usedOcr: params.usedOcr || params.config.usedOcr || undefined,
+  };
+  await db
+    .update(generatedBatches)
+    .set({
+      config: nextConfig,
+      progressMessage: params.progressMessage,
+    })
+    .where(eq(generatedBatches.id, params.batchId));
+}
+
+async function runChunkPlanForBatch(params: {
+  batchId: number;
+  plan: { chunkText: string; count: number | 'ALL' }[];
+  targetIndices: number[];
+  priorCompleted: Set<number>;
+  existingContents: string[];
+  config: GeneratedBatchConfig;
+  subjectName: string;
+  chapter: string | null;
+  usedOcr: boolean;
+}): Promise<void> {
+  const {
+    batchId,
+    plan,
+    targetIndices,
+    priorCompleted,
+    existingContents,
+    config,
+    subjectName,
+    chapter,
+    usedOcr,
+  } = params;
+
+  const mode: 'AUTO_ALL' | 'FIXED_COUNT' =
+    config.generationMode === 'FIXED_COUNT' ? 'FIXED_COUNT' : 'AUTO_ALL';
+
+  activeBatchJobs.add(batchId);
+  const completedSet = new Set<number>(priorCompleted);
+  const acceptedContents = [...existingContents];
+  let generatedTotal = existingContents.length;
+  const retryQueue: number[] = [];
+  const stillFailed: number[] = [];
+  let lastTransientError: unknown = null;
+
+  try {
+    const totalToProcess = targetIndices.length;
+    await db
+      .update(generatedBatches)
+      .set({
+        status: 'PROCESSING',
+        progressStage: 'GENERATING',
+        errorMessage: null,
+        progressMessage:
+          totalToProcess < plan.length
+            ? `Đang tiếp tục xử lý phần ${(targetIndices[0] ?? 0) + 1}/${plan.length} (${completedSet.size}/${plan.length} phần đã xong)...`
+            : `Đang xử lý phần 1/${plan.length} của tài liệu...`,
+      })
+      .where(eq(generatedBatches.id, batchId));
+
+    // Pass 1: Process target chunks with pacing delay; collect transient failures for pass 2
+    for (let stepIdx = 0; stepIdx < targetIndices.length; stepIdx++) {
+      if (mode === 'AUTO_ALL' && generatedTotal >= MAX_AUTO_QUESTIONS) {
+        break;
+      }
+
+      const chunkIdx = targetIndices[stepIdx];
+      const step = plan[chunkIdx];
+      if (!step || !step.chunkText) {
+        completedSet.add(chunkIdx);
+        continue;
+      }
+
+      if (stepIdx > 0) {
+        await sleep(INTER_CHUNK_DELAY_MS);
+        await db
+          .update(generatedBatches)
+          .set({
+            progressMessage: `Đang xử lý phần ${chunkIdx + 1}/${plan.length} của tài liệu...`,
+          })
+          .where(eq(generatedBatches.id, batchId));
+      }
+
+      try {
+        const rawGenerated = await generateQuestionsFromChunk({
+          chunkText: step.chunkText,
+          count: step.count,
+          subjectName,
+          chapter,
+          questionType: config.questionType,
+          difficulty: config.difficulty,
+          existingQuestionContents: acceptedContents,
+        });
+
+        let uniqueQuestions = deduplicateGeneratedQuestions(rawGenerated, acceptedContents, 0.72);
+        if (mode === 'AUTO_ALL' && generatedTotal + uniqueQuestions.length > MAX_AUTO_QUESTIONS) {
+          uniqueQuestions = uniqueQuestions.slice(0, MAX_AUTO_QUESTIONS - generatedTotal);
+        }
+
+        if (uniqueQuestions.length > 0) {
+          await db.insert(generatedQuestions).values(
+            uniqueQuestions.map((q) => ({
+              batchId,
+              content: q.content,
+              type: q.type,
+              difficulty: q.difficulty,
+              options: q.options,
+              statements: q.statements ?? null,
+              numericConfig: q.numericConfig ?? null,
+              explanation: q.explanation,
+              sourceExcerpt: q.sourceExcerpt,
+              chunkText: q.chunkText,
+              reviewStatus: 'PENDING',
+            })),
+          );
+          for (const q of uniqueQuestions) {
+            acceptedContents.push(q.content);
+          }
+          generatedTotal += uniqueQuestions.length;
+        }
+
+        completedSet.add(chunkIdx);
+        await persistBatchProgress({
+          batchId,
+          config,
+          progressMessage: `Đã xong phần ${chunkIdx + 1}/${plan.length} (${generatedTotal} câu hỏi)...`,
+          completedSet,
+          failedList: retryQueue,
+          totalChunks: plan.length,
+          usedOcr,
+        });
+      } catch (chunkErr) {
+        if (!isTransientGeminiError(chunkErr)) {
+          throw chunkErr;
+        }
+        lastTransientError = chunkErr;
+        retryQueue.push(chunkIdx);
+        console.warn(
+          `AI batch #${batchId} chunk ${chunkIdx + 1}/${plan.length} transient error (queued for retry pass):`,
+          chunkErr instanceof Error ? chunkErr.message : String(chunkErr),
+        );
+        await persistBatchProgress({
+          batchId,
+          config,
+          progressMessage: `Phần ${chunkIdx + 1}/${plan.length} đang bận, tạm chuyển sang phần tiếp theo...`,
+          completedSet,
+          failedList: retryQueue,
+          totalChunks: plan.length,
+          usedOcr,
+        });
+      }
+    }
+
+    // Pass 2: Cool down briefly and retry chunks that hit transient 503/429/timeout
+    if (retryQueue.length > 0 && !(mode === 'AUTO_ALL' && generatedTotal >= MAX_AUTO_QUESTIONS)) {
+      await db
+        .update(generatedBatches)
+        .set({
+          progressMessage: `Đang thử lại ${retryQueue.length} phần bị gián đoạn tạm thời...`,
+        })
+        .where(eq(generatedBatches.id, batchId));
+
+      await sleep(RETRY_PASS_COOLDOWN_MS);
+
+      for (let rIdx = 0; rIdx < retryQueue.length; rIdx++) {
+        if (mode === 'AUTO_ALL' && generatedTotal >= MAX_AUTO_QUESTIONS) {
+          for (let rest = rIdx; rest < retryQueue.length; rest++) {
+            stillFailed.push(retryQueue[rest]);
+          }
+          break;
+        }
+
+        const chunkIdx = retryQueue[rIdx];
+        const step = plan[chunkIdx];
+        if (!step || !step.chunkText) {
+          completedSet.add(chunkIdx);
+          continue;
+        }
+
+        if (rIdx > 0) {
+          await sleep(INTER_CHUNK_DELAY_MS * 2);
+        }
+
+        await db
+          .update(generatedBatches)
+          .set({
+            progressMessage: `Đang thử lại phần ${chunkIdx + 1}/${plan.length} (${rIdx + 1}/${retryQueue.length})...`,
+          })
+          .where(eq(generatedBatches.id, batchId));
+
+        try {
+          const rawGenerated = await generateQuestionsFromChunk({
+            chunkText: step.chunkText,
+            count: step.count,
+            subjectName,
+            chapter,
+            questionType: config.questionType,
+            difficulty: config.difficulty,
+            existingQuestionContents: acceptedContents,
+          });
+
+          let uniqueQuestions = deduplicateGeneratedQuestions(rawGenerated, acceptedContents, 0.72);
+          if (mode === 'AUTO_ALL' && generatedTotal + uniqueQuestions.length > MAX_AUTO_QUESTIONS) {
+            uniqueQuestions = uniqueQuestions.slice(0, MAX_AUTO_QUESTIONS - generatedTotal);
+          }
+
+          if (uniqueQuestions.length > 0) {
+            await db.insert(generatedQuestions).values(
+              uniqueQuestions.map((q) => ({
+                batchId,
+                content: q.content,
+                type: q.type,
+                difficulty: q.difficulty,
+                options: q.options,
+                statements: q.statements ?? null,
+                numericConfig: q.numericConfig ?? null,
+                explanation: q.explanation,
+                sourceExcerpt: q.sourceExcerpt,
+                chunkText: q.chunkText,
+                reviewStatus: 'PENDING',
+              })),
+            );
+            for (const q of uniqueQuestions) {
+              acceptedContents.push(q.content);
+            }
+            generatedTotal += uniqueQuestions.length;
+          }
+
+          completedSet.add(chunkIdx);
+        } catch (retryErr) {
+          if (!isTransientGeminiError(retryErr)) {
+            throw retryErr;
+          }
+          lastTransientError = retryErr;
+          stillFailed.push(chunkIdx);
+        }
+      }
+    }
+
+    // Supplementary pass if FIXED_COUNT is short of targetCount and no failures aborted
+    if (
+      mode === 'FIXED_COUNT' &&
+      generatedTotal > 0 &&
+      generatedTotal < config.count &&
+      stillFailed.length === 0
+    ) {
+      const remaining = Math.min(config.count - generatedTotal, 20);
+      const richestChunk = [...plan].sort((a, b) => b.chunkText.length - a.chunkText.length)[0]
+        ?.chunkText;
+      if (richestChunk && remaining > 0) {
+        try {
+          const extra = await generateQuestionsFromChunk({
+            chunkText: richestChunk,
+            count: remaining,
+            subjectName,
+            chapter,
+            questionType: config.questionType,
+            difficulty: config.difficulty,
+            existingQuestionContents: acceptedContents,
+          });
+          const uniqueExtra = deduplicateGeneratedQuestions(extra, acceptedContents, 0.72).slice(
+            0,
+            remaining,
+          );
+          if (uniqueExtra.length > 0) {
+            await db.insert(generatedQuestions).values(
+              uniqueExtra.map((q) => ({
+                batchId,
+                content: q.content,
+                type: q.type,
+                difficulty: q.difficulty,
+                options: q.options,
+                statements: q.statements ?? null,
+                numericConfig: q.numericConfig ?? null,
+                explanation: q.explanation,
+                sourceExcerpt: q.sourceExcerpt,
+                chunkText: q.chunkText,
+                reviewStatus: 'PENDING',
+              })),
+            );
+            generatedTotal += uniqueExtra.length;
+          }
+        } catch (extraErr) {
+          if (!isTransientGeminiError(extraErr)) throw extraErr;
+          lastTransientError = extraErr;
+        }
+      }
+    }
+
+    const finalConfig: GeneratedBatchConfig = {
+      ...config,
+      completedChunkIndices: Array.from(completedSet).sort((a, b) => a - b),
+      failedChunkIndices: Array.from(new Set(stillFailed)).sort((a, b) => a - b),
+      totalChunks: plan.length,
+      usedOcr: usedOcr || config.usedOcr || undefined,
+    };
+
+    if (generatedTotal === 0) {
+      const errMsg =
+        lastTransientError instanceof Error
+          ? lastTransientError.message
+          : 'AI không thể tạo câu hỏi hợp lệ từ nội dung tài liệu này. Vui lòng thử lại sau ít phút.';
+      await db
+        .update(generatedBatches)
+        .set({
+          config: finalConfig,
+          status: 'FAILED',
+          progressStage: 'FAILED',
+          errorMessage: errMsg,
+        })
+        .where(eq(generatedBatches.id, batchId));
+      return;
+    }
+
+    let finalNotice: string | null = null;
+    if (stillFailed.length > 0) {
+      finalNotice = `Đã tạo được ${generatedTotal} câu hỏi từ ${completedSet.size}/${plan.length} phần. Còn ${stillFailed.length} phần bị gián đoạn tạm thời do AI quá tải — bạn có thể xem/lưu ngay các câu đã tạo hoặc bấm "Tạo tiếp phần còn lại".`;
+    } else if (mode === 'AUTO_ALL') {
+      const ocrPrefix = usedOcr ? 'Đã nhận diện OCR PDF scan · ' : '';
+      finalNotice =
+        generatedTotal >= MAX_AUTO_QUESTIONS
+          ? `${ocrPrefix}Đã tạo tối đa ${generatedTotal} câu hỏi từ ${plan.length} phần nội dung của tài liệu.`
+          : `${ocrPrefix}Đã phân tích toàn bộ ${plan.length} phần nội dung và tạo ${generatedTotal} câu hỏi.`;
+    } else if (generatedTotal < config.count) {
+      finalNotice = `Chỉ tạo được ${generatedTotal}/${config.count} câu do nội dung tài liệu hạn chế.`;
+    } else if (usedOcr) {
+      finalNotice = `Đã trích xuất OCR từ PDF scan và tạo ${generatedTotal}/${config.count} câu hỏi.`;
+    }
+
+    await db
+      .update(generatedBatches)
+      .set({
+        config: finalConfig,
+        status: 'DONE',
+        progressStage: 'DONE',
+        progressMessage: finalNotice,
+        errorMessage: null,
+      })
+      .where(eq(generatedBatches.id, batchId));
+  } catch (error) {
+    console.error(`AI generation batch #${batchId} failed:`, error);
+    const errMsg =
+      error instanceof Error ? error.message : 'Quá trình xử lý tài liệu và tạo câu hỏi gặp sự cố.';
+    const failedIndices = Array.from(
+      new Set(
+        [...stillFailed, ...retryQueue, ...targetIndices].filter((idx) => !completedSet.has(idx)),
+      ),
+    ).sort((a, b) => a - b);
+
+    await db
+      .update(generatedBatches)
+      .set({
+        config: {
+          ...config,
+          completedChunkIndices: Array.from(completedSet).sort((a, b) => a - b),
+          failedChunkIndices: failedIndices,
+          totalChunks: plan.length,
+          usedOcr: usedOcr || config.usedOcr || undefined,
+        },
+        status: 'FAILED',
+        progressStage: 'FAILED',
+        errorMessage: errMsg,
+      })
+      .where(eq(generatedBatches.id, batchId));
+  } finally {
+    activeBatchJobs.delete(batchId);
+  }
+}
 
 async function processBatchAsync(params: {
   batchId: number;
@@ -205,11 +657,17 @@ async function processBatchAsync(params: {
   const mode: 'AUTO_ALL' | 'FIXED_COUNT' =
     config.generationMode === 'FIXED_COUNT' ? 'FIXED_COUNT' : 'AUTO_ALL';
 
+  activeBatchJobs.add(batchId);
   try {
     // Stage 1: Extracting
     await db
       .update(generatedBatches)
-      .set({ progressStage: 'EXTRACTING', status: 'PROCESSING', progressMessage: null })
+      .set({
+        progressStage: 'EXTRACTING',
+        status: 'PROCESSING',
+        progressMessage: null,
+        errorMessage: null,
+      })
       .where(eq(generatedBatches.id, batchId));
 
     const extracted = await extractTextFromDocumentBuffer(buffer, ext, {
@@ -238,142 +696,22 @@ async function processBatchAsync(params: {
     }
 
     const plan = buildChunkGenerationPlan(allChunks, mode, config.count, 150);
+    const allIndices = plan.map((_, idx) => idx);
 
-    // Stage 3: Generating questions chunk by chunk
-    await db
-      .update(generatedBatches)
-      .set({
-        progressStage: 'GENERATING',
-        progressMessage: `Đang xử lý phần 1/${plan.length} của tài liệu...`,
-      })
-      .where(eq(generatedBatches.id, batchId));
-
-    const acceptedContents: string[] = [];
-    let generatedTotal = 0;
-
-    for (let i = 0; i < plan.length; i++) {
-      if (mode === 'AUTO_ALL' && generatedTotal >= MAX_AUTO_QUESTIONS) {
-        break;
-      }
-
-      const step = plan[i];
-      if (!step.chunkText) continue;
-
-      if (i > 0) {
-        await db
-          .update(generatedBatches)
-          .set({
-            progressMessage: `Đang xử lý phần ${i + 1}/${plan.length} của tài liệu...`,
-          })
-          .where(eq(generatedBatches.id, batchId));
-      }
-
-      const rawGenerated = await generateQuestionsFromChunk({
-        chunkText: step.chunkText,
-        count: step.count,
-        subjectName,
-        chapter,
-        questionType: config.questionType,
-        difficulty: config.difficulty,
-        existingQuestionContents: acceptedContents,
-      });
-
-      let uniqueQuestions = deduplicateGeneratedQuestions(rawGenerated, acceptedContents, 0.72);
-      if (mode === 'AUTO_ALL' && generatedTotal + uniqueQuestions.length > MAX_AUTO_QUESTIONS) {
-        uniqueQuestions = uniqueQuestions.slice(0, MAX_AUTO_QUESTIONS - generatedTotal);
-      }
-
-      if (uniqueQuestions.length > 0) {
-        await db.insert(generatedQuestions).values(
-          uniqueQuestions.map((q) => ({
-            batchId,
-            content: q.content,
-            type: q.type,
-            difficulty: q.difficulty,
-            options: q.options,
-            statements: q.statements ?? null,
-            numericConfig: q.numericConfig ?? null,
-            explanation: q.explanation,
-            sourceExcerpt: q.sourceExcerpt,
-            chunkText: q.chunkText,
-            reviewStatus: 'PENDING',
-          })),
-        );
-        for (const q of uniqueQuestions) {
-          acceptedContents.push(q.content);
-        }
-        generatedTotal += uniqueQuestions.length;
-      }
-    }
-
-    // If FIXED_COUNT is short of targetCount and there is content remaining, try 1 supplementary pass on richest chunk
-    if (mode === 'FIXED_COUNT' && generatedTotal > 0 && generatedTotal < config.count) {
-      const remaining = Math.min(config.count - generatedTotal, 20);
-      const richestChunk = [...plan].sort((a, b) => b.chunkText.length - a.chunkText.length)[0]?.chunkText;
-      if (richestChunk && remaining > 0) {
-        const extra = await generateQuestionsFromChunk({
-          chunkText: richestChunk,
-          count: remaining,
-          subjectName,
-          chapter,
-          questionType: config.questionType,
-          difficulty: config.difficulty,
-          existingQuestionContents: acceptedContents,
-        });
-        const uniqueExtra = deduplicateGeneratedQuestions(extra, acceptedContents, 0.72).slice(
-          0,
-          remaining,
-        );
-        if (uniqueExtra.length > 0) {
-          await db.insert(generatedQuestions).values(
-            uniqueExtra.map((q) => ({
-              batchId,
-              content: q.content,
-              type: q.type,
-              difficulty: q.difficulty,
-              options: q.options,
-              statements: q.statements ?? null,
-              numericConfig: q.numericConfig ?? null,
-              explanation: q.explanation,
-              sourceExcerpt: q.sourceExcerpt,
-              chunkText: q.chunkText,
-              reviewStatus: 'PENDING',
-            })),
-          );
-          generatedTotal += uniqueExtra.length;
-        }
-      }
-    }
-
-    if (generatedTotal === 0) {
-      throw new Error(
-        'AI không thể tạo câu hỏi hợp lệ từ nội dung tài liệu này. Vui lòng thử tài liệu rõ ràng hơn hoặc thay đổi cấu hình.',
-      );
-    }
-
-    let finalNotice: string | null = null;
-    if (mode === 'AUTO_ALL') {
-      const ocrPrefix = extracted.usedOcr ? 'Đã nhận diện OCR PDF scan · ' : '';
-      finalNotice =
-        generatedTotal >= MAX_AUTO_QUESTIONS
-          ? `${ocrPrefix}Đã tạo tối đa ${generatedTotal} câu hỏi từ ${plan.length} phần nội dung của tài liệu.`
-          : `${ocrPrefix}Đã phân tích toàn bộ ${plan.length} phần nội dung và tạo ${generatedTotal} câu hỏi.`;
-    } else if (generatedTotal < config.count) {
-      finalNotice = `Chỉ tạo được ${generatedTotal}/${config.count} câu do nội dung tài liệu hạn chế.`;
-    } else if (extracted.usedOcr) {
-      finalNotice = `Đã trích xuất OCR từ PDF scan và tạo ${generatedTotal}/${config.count} câu hỏi.`;
-    }
-
-    await db
-      .update(generatedBatches)
-      .set({
-        status: 'DONE',
-        progressStage: 'DONE',
-        progressMessage: finalNotice,
-      })
-      .where(eq(generatedBatches.id, batchId));
+    await runChunkPlanForBatch({
+      batchId,
+      plan,
+      targetIndices: allIndices,
+      priorCompleted: new Set<number>(),
+      existingContents: [],
+      config,
+      subjectName,
+      chapter,
+      usedOcr: extracted.usedOcr,
+    });
   } catch (error) {
-    console.error(`AI generation batch #${batchId} failed:`, error);
+    activeBatchJobs.delete(batchId);
+    console.error(`AI generation batch #${batchId} failed during extraction/analysis:`, error);
     const errMsg =
       error instanceof Error ? error.message : 'Quá trình xử lý tài liệu và tạo câu hỏi gặp sự cố.';
     await db
@@ -591,6 +929,7 @@ router.get(
           subjectName: subjects.name,
           chapter: generatedBatches.chapter,
           targetCount: generatedBatches.targetCount,
+          config: generatedBatches.config,
           progressStage: generatedBatches.progressStage,
           progressMessage: generatedBatches.progressMessage,
           errorMessage: generatedBatches.errorMessage,
@@ -681,16 +1020,209 @@ router.get(
         return;
       }
 
+      let effectiveBatch = batch;
+      if (
+        batch.status === 'PROCESSING' &&
+        !activeBatchJobs.has(batch.id) &&
+        Date.now() - new Date(batch.createdAt).getTime() > 5000
+      ) {
+        const interruptedMsg =
+          'Tiến trình bị gián đoạn tạm thời do máy chủ khởi động lại. Bấm "Tạo tiếp phần còn lại" để hoàn tất.';
+        await db
+          .update(generatedBatches)
+          .set({
+            status: 'FAILED',
+            progressStage: 'FAILED',
+            errorMessage: interruptedMsg,
+          })
+          .where(eq(generatedBatches.id, batch.id));
+        effectiveBatch = {
+          ...batch,
+          status: 'FAILED',
+          progressStage: 'FAILED',
+          errorMessage: interruptedMsg,
+        };
+      }
+
       const items = await db
         .select()
         .from(generatedQuestions)
         .where(eq(generatedQuestions.batchId, batchId))
         .orderBy(generatedQuestions.id);
 
-      res.json({ batch, questions: items });
+      res.json({ batch: effectiveBatch, questions: items });
     } catch (error) {
       console.error('Failed to get AI batch details:', error);
       res.status(500).json({ error: 'Không thể tải chi tiết câu hỏi đã tạo.' });
+    }
+  },
+);
+
+router.post(
+  '/questions/generate-batches/:batchId/retry',
+  requireAuth,
+  requireRole('TEACHER', 'ADMIN'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const batchId = Number(req.params['batchId']);
+      if (!Number.isFinite(batchId)) {
+        res.status(400).json({ error: 'Mã phiên tạo câu hỏi không hợp lệ.' });
+        return;
+      }
+
+      const [batch] = await db
+        .select({
+          id: generatedBatches.id,
+          teacherId: generatedBatches.teacherId,
+          sourceFile: generatedBatches.sourceFile,
+          originalFileName: generatedBatches.originalFileName,
+          extractedText: generatedBatches.extractedText,
+          subjectId: generatedBatches.subjectId,
+          subjectName: subjects.name,
+          chapter: generatedBatches.chapter,
+          config: generatedBatches.config,
+          targetCount: generatedBatches.targetCount,
+          progressStage: generatedBatches.progressStage,
+          progressMessage: generatedBatches.progressMessage,
+          errorMessage: generatedBatches.errorMessage,
+          status: generatedBatches.status,
+          createdAt: generatedBatches.createdAt,
+        })
+        .from(generatedBatches)
+        .innerJoin(subjects, eq(generatedBatches.subjectId, subjects.id))
+        .where(eq(generatedBatches.id, batchId))
+        .limit(1);
+
+      if (!batch) {
+        res.status(404).json({ error: 'Không tìm thấy phiên tạo câu hỏi.' });
+        return;
+      }
+
+      if (req.currentUser!.role !== 'ADMIN' && batch.teacherId !== req.currentUser!.id) {
+        res.status(403).json({ error: 'Bạn không có quyền tiếp tục phiên tạo câu hỏi này.' });
+        return;
+      }
+
+      if (activeBatchJobs.has(batchId)) {
+        res.status(409).json({ error: 'Phiên tạo câu hỏi này đang được xử lý. Vui lòng đợi trong giây lát.' });
+        return;
+      }
+
+      const config = batch.config;
+      const mode: 'AUTO_ALL' | 'FIXED_COUNT' =
+        config.generationMode === 'FIXED_COUNT' ? 'FIXED_COUNT' : 'AUTO_ALL';
+
+      let sourceText = (batch.extractedText ?? '').trim();
+      let usedOcr = Boolean(config.usedOcr);
+
+      // If extraction never completed before failing, re-read uploaded file safely from DOCS_DIR
+      if (!sourceText) {
+        const fileName = path.basename(batch.sourceFile || '');
+        const resolvedPath = path.resolve(DOCS_DIR, fileName);
+        if (!fileName || !resolvedPath.startsWith(DOCS_DIR + path.sep) || !fs.existsSync(resolvedPath)) {
+          res.status(400).json({
+            error: 'Không tìm thấy nội dung tài liệu gốc để tiếp tục. Vui lòng tải lại tệp mới.',
+          });
+          return;
+        }
+        const ext = getValidatedExtension(batch.originalFileName);
+        if (!ext) {
+          res.status(400).json({ error: 'Định dạng tài liệu gốc không hợp lệ.' });
+          return;
+        }
+        const fileBuffer = fs.readFileSync(resolvedPath);
+        void processBatchAsync({
+          batchId: batch.id,
+          buffer: fileBuffer,
+          ext,
+          config: { ...config, completedChunkIndices: [], failedChunkIndices: [] },
+          subjectName: batch.subjectName,
+          chapter: batch.chapter,
+        });
+        res.status(202).json({
+          batchId: batch.id,
+          batch: {
+            ...batch,
+            status: 'PROCESSING',
+            progressStage: 'EXTRACTING',
+            errorMessage: null,
+            progressMessage: 'Đang trích xuất lại nội dung tài liệu...',
+          },
+        });
+        return;
+      }
+
+      const allChunks = chunkDocumentText(sourceText, {
+        minWords: 320,
+        maxWords: 850,
+        overlapWords: 60,
+      });
+
+      if (allChunks.length === 0) {
+        res.status(400).json({ error: 'Không tìm thấy nội dung văn bản phù hợp để tiếp tục.' });
+        return;
+      }
+
+      const plan = buildChunkGenerationPlan(allChunks, mode, config.count, 150);
+      const { targetIndices, priorCompleted } = computeResumeChunkIndices(
+        plan.length,
+        config,
+        batch.progressMessage,
+      );
+
+      if (targetIndices.length === 0) {
+        res.json({
+          batchId: batch.id,
+          batch,
+          resumeCount: 0,
+          message: 'Tất cả các phần của tài liệu đã được xử lý xong.',
+        });
+        return;
+      }
+
+      const existingRows = await db
+        .select({ content: generatedQuestions.content })
+        .from(generatedQuestions)
+        .where(eq(generatedQuestions.batchId, batchId));
+
+      const resumeMessage = `Đang tiếp tục xử lý phần ${(targetIndices[0] ?? 0) + 1}/${plan.length} (${priorCompleted.size}/${plan.length} phần đã xong)...`;
+
+      await db
+        .update(generatedBatches)
+        .set({
+          status: 'PROCESSING',
+          progressStage: 'GENERATING',
+          errorMessage: null,
+          progressMessage: resumeMessage,
+        })
+        .where(eq(generatedBatches.id, batchId));
+
+      void runChunkPlanForBatch({
+        batchId: batch.id,
+        plan,
+        targetIndices,
+        priorCompleted,
+        existingContents: existingRows.map((r) => r.content),
+        config,
+        subjectName: batch.subjectName,
+        chapter: batch.chapter,
+        usedOcr,
+      });
+
+      res.status(202).json({
+        batchId: batch.id,
+        resumeCount: targetIndices.length,
+        batch: {
+          ...batch,
+          status: 'PROCESSING',
+          progressStage: 'GENERATING',
+          errorMessage: null,
+          progressMessage: resumeMessage,
+        },
+      });
+    } catch (error) {
+      console.error('Failed to retry AI generation batch:', error);
+      res.status(500).json({ error: 'Không thể khởi động lại phiên tạo câu hỏi.' });
     }
   },
 );
@@ -963,6 +1495,304 @@ router.post(
     }
   },
 );
+
+const explainDraftSchema = z.object({
+  content: z.string().trim().min(3, 'Vui lòng nhập nội dung câu hỏi trước khi tạo giải thích.').max(5000),
+  type: z.string().trim().min(2).max(50),
+  subjectName: z.string().trim().max(150).optional().nullable(),
+  chapter: z.string().trim().max(150).optional().nullable(),
+  options: z
+    .array(
+      z.object({
+        content: z.string().trim().min(1).max(1500),
+        isCorrect: z.boolean(),
+      }),
+    )
+    .optional(),
+  statements: z
+    .array(
+      z.object({
+        label: z.string().trim().max(10),
+        content: z.string().trim().min(1).max(1500),
+        isCorrectTrue: z.boolean(),
+      }),
+    )
+    .optional(),
+  numericConfig: z
+    .object({
+      correctAnswer: z.coerce.number(),
+      answerFormat: z.string().trim().optional().nullable(),
+      decimalPlaces: z.coerce.number().int().optional().nullable(),
+      tolerance: z.coerce.number().optional().nullable(),
+      unit: z.string().trim().max(60).optional().nullable(),
+    })
+    .optional()
+    .nullable(),
+  matchingPairs: z
+    .array(
+      z.object({
+        leftItem: z.string().trim().min(1).max(1000),
+        rightItem: z.string().trim().min(1).max(1000),
+      }),
+    )
+    .optional(),
+  sourceContext: z.string().trim().max(4000).optional().nullable(),
+});
+
+router.post(
+  '/questions/explain-draft',
+  requireAuth,
+  requireRole('TEACHER', 'ADMIN'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const parsed = explainDraftSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Dữ liệu câu hỏi không hợp lệ.' });
+        return;
+      }
+
+      const result = await generateDetailedExplanationWithGemini({
+        content: parsed.data.content,
+        type: parsed.data.type,
+        subjectName: parsed.data.subjectName,
+        chapter: parsed.data.chapter,
+        options: parsed.data.options,
+        statements: parsed.data.statements,
+        numericConfig: parsed.data.numericConfig,
+        matchingPairs: parsed.data.matchingPairs,
+        sourceContext: parsed.data.sourceContext,
+      });
+
+      res.json(result);
+    } catch (error) {
+      console.error('Explain draft question error:', error);
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Không thể tạo giải thích đáp án bằng AI.',
+      });
+    }
+  },
+);
+
+router.post(
+  '/questions/generated/:id/explain',
+  requireAuth,
+  requireRole('TEACHER', 'ADMIN'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const id = Number(req.params['id']);
+      if (!Number.isFinite(id)) {
+        res.status(400).json({ error: 'ID câu hỏi không hợp lệ.' });
+        return;
+      }
+
+      const [existing] = await db
+        .select()
+        .from(generatedQuestions)
+        .where(eq(generatedQuestions.id, id))
+        .limit(1);
+
+      if (!existing) {
+        res.status(404).json({ error: 'Không tìm thấy câu hỏi.' });
+        return;
+      }
+
+      const [batch] = await db
+        .select({
+          id: generatedBatches.id,
+          teacherId: generatedBatches.teacherId,
+          subjectName: subjects.name,
+          chapter: generatedBatches.chapter,
+        })
+        .from(generatedBatches)
+        .innerJoin(subjects, eq(generatedBatches.subjectId, subjects.id))
+        .where(eq(generatedBatches.id, existing.batchId))
+        .limit(1);
+
+      if (!batch || (req.currentUser!.role !== 'ADMIN' && batch.teacherId !== req.currentUser!.id)) {
+        res.status(403).json({ error: 'Bạn không có quyền tạo giải thích cho câu hỏi này.' });
+        return;
+      }
+
+      const aiResult = await generateDetailedExplanationWithGemini({
+        content: existing.content,
+        type: existing.type,
+        subjectName: batch.subjectName,
+        chapter: batch.chapter,
+        options: existing.options ?? [],
+        statements: (existing.statements ?? []).map((s) => ({
+          label: s.label,
+          content: s.content,
+          isCorrectTrue: s.isCorrectTrue,
+        })),
+        numericConfig: existing.numericConfig ?? null,
+        sourceContext: existing.sourceExcerpt || existing.chunkText || null,
+      });
+
+      const stmtExpMap = new Map(
+        aiResult.statementExplanations.map((item) => [item.label.toLowerCase(), item.explanation]),
+      );
+
+      const updatedStatements =
+        existing.type === 'TRUE_FALSE_GROUP' && existing.statements
+          ? existing.statements.map((s) => ({
+              ...s,
+              explanation: stmtExpMap.get(s.label.toLowerCase()) || s.explanation,
+            }))
+          : existing.statements;
+
+      const [updated] = await db
+        .update(generatedQuestions)
+        .set({
+          explanation: aiResult.explanation,
+          statements: updatedStatements,
+        })
+        .where(eq(generatedQuestions.id, id))
+        .returning();
+
+      // Keep saved bank question in sync if teacher already saved it
+      if (existing.savedQuestionId) {
+        await db
+          .update(questions)
+          .set({ explanation: aiResult.explanation })
+          .where(eq(questions.id, existing.savedQuestionId));
+        if (existing.type === 'TRUE_FALSE_GROUP' && updatedStatements) {
+          const bankStmts = await db
+            .select()
+            .from(trueFalseStatements)
+            .where(eq(trueFalseStatements.questionId, existing.savedQuestionId));
+          for (const st of bankStmts) {
+            const newExp = stmtExpMap.get(st.label.toLowerCase());
+            if (newExp) {
+              await db
+                .update(trueFalseStatements)
+                .set({ explanation: newExp })
+                .where(eq(trueFalseStatements.id, st.id));
+            }
+          }
+        }
+      }
+
+      res.json({ question: updated });
+    } catch (error) {
+      console.error('Explain generated question error:', error);
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Không thể tạo giải thích đáp án bằng AI.',
+      });
+    }
+  },
+);
+
+router.post(
+  '/questions/:id/generate-explanation',
+  requireAuth,
+  requireRole('TEACHER', 'ADMIN'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const id = Number(req.params['id']);
+      if (!Number.isFinite(id)) {
+        res.status(400).json({ error: 'ID câu hỏi không hợp lệ.' });
+        return;
+      }
+
+      const [question] = await db
+        .select({
+          id: questions.id,
+          createdBy: questions.createdBy,
+          content: questions.content,
+          type: questions.type,
+          chapter: questions.chapter,
+          correctAnswer: questions.correctAnswer,
+          answerFormat: questions.answerFormat,
+          decimalPlaces: questions.decimalPlaces,
+          tolerance: questions.tolerance,
+          unit: questions.unit,
+          subjectName: subjects.name,
+        })
+        .from(questions)
+        .innerJoin(subjects, eq(questions.subjectId, subjects.id))
+        .where(eq(questions.id, id))
+        .limit(1);
+
+      if (!question) {
+        res.status(404).json({ error: 'Không tìm thấy câu hỏi.' });
+        return;
+      }
+
+      if (req.currentUser!.role !== 'ADMIN' && question.createdBy !== req.currentUser!.id) {
+        res.status(403).json({ error: 'Bạn không có quyền cập nhật giải thích cho câu hỏi này.' });
+        return;
+      }
+
+      const [optRows, stmtRows, pairRows] = await Promise.all([
+        db.select().from(options).where(eq(options.questionId, id)).orderBy(options.order),
+        db
+          .select()
+          .from(trueFalseStatements)
+          .where(eq(trueFalseStatements.questionId, id))
+          .orderBy(trueFalseStatements.order),
+        db.select().from(matchingPairs).where(eq(matchingPairs.questionId, id)),
+      ]);
+
+      const aiResult = await generateDetailedExplanationWithGemini({
+        content: question.content,
+        type: question.type,
+        subjectName: question.subjectName,
+        chapter: question.chapter,
+        options: optRows.map((o) => ({ content: o.content, isCorrect: o.isCorrect })),
+        statements: stmtRows.map((s) => ({
+          label: s.label,
+          content: s.content,
+          isCorrectTrue: s.isCorrectTrue,
+        })),
+        numericConfig:
+          question.type === 'SHORT_ANSWER_NUMBER' && question.correctAnswer !== null
+            ? {
+                correctAnswer: question.correctAnswer,
+                answerFormat: question.answerFormat,
+                decimalPlaces: question.decimalPlaces,
+                tolerance: question.tolerance,
+                unit: question.unit,
+              }
+            : null,
+        matchingPairs: pairRows.map((p) => ({ leftItem: p.leftItem, rightItem: p.rightItem })),
+      });
+
+      await db
+        .update(questions)
+        .set({ explanation: aiResult.explanation })
+        .where(eq(questions.id, id));
+
+      const stmtExpMap = new Map(
+        aiResult.statementExplanations.map((item) => [item.label.toLowerCase(), item.explanation]),
+      );
+
+      const updatedStatements = [];
+      for (const st of stmtRows) {
+        const newExp = stmtExpMap.get(st.label.toLowerCase());
+        if (newExp) {
+          await db
+            .update(trueFalseStatements)
+            .set({ explanation: newExp })
+            .where(eq(trueFalseStatements.id, st.id));
+          updatedStatements.push({ ...st, explanation: newExp });
+        } else {
+          updatedStatements.push(st);
+        }
+      }
+
+      res.json({
+        explanation: aiResult.explanation,
+        statements: updatedStatements,
+      });
+    } catch (error) {
+      console.error('Generate bank question explanation error:', error);
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Không thể tạo giải thích đáp án bằng AI.',
+      });
+    }
+  },
+);
+
 
 router.post(
   '/questions/generate-batches/:batchId/save',

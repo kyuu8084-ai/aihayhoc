@@ -1,9 +1,33 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
-const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32).toString('hex');
+let cachedFallbackSecret: string | null = null;
 
 function getSessionSecret(): string {
-  return process.env['SESSION_SECRET'] || EPHEMERAL_FALLBACK_SECRET;
+  const envSecret = process.env['SESSION_SECRET']?.trim();
+  if (envSecret) return envSecret;
+  if (cachedFallbackSecret) return cachedFallbackSecret;
+
+  const workspaceHash = crypto.createHash('sha256').update(process.cwd()).digest('hex').slice(0, 12);
+  const secretFile = path.join(os.tmpdir(), `onthi247-session-${workspaceHash}.key`);
+  try {
+    if (fs.existsSync(secretFile)) {
+      const existing = fs.readFileSync(secretFile, 'utf8').trim();
+      if (existing.length >= 32) {
+        cachedFallbackSecret = existing;
+        return existing;
+      }
+    }
+    const generated = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(secretFile, generated, { mode: 0o600 });
+    cachedFallbackSecret = generated;
+    return generated;
+  } catch {
+    cachedFallbackSecret = crypto.randomBytes(32).toString('hex');
+    return cachedFallbackSecret;
+  }
 }
 
 export function hashPassword(password: string): string {

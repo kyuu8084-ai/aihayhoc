@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { FileSpreadsheet, Pencil, Plus, Search, Sparkles, Trash2 } from 'lucide-react';
+import { FileSpreadsheet, Loader2, Pencil, Plus, Search, Sparkles, Trash2 } from 'lucide-react';
 import { AppShell } from '../components/AppShell';
 import { MathText } from '../components/MathText';
 import { formatDifficulty, formatQuestionType } from '../components/Labels';
@@ -17,6 +17,7 @@ interface StatementItem {
   label: string;
   content: string;
   isCorrectTrue: boolean;
+  explanation?: string | null;
 }
 
 interface QuestionItem {
@@ -51,6 +52,7 @@ export function TeacherQuestionsPage() {
   const [type, setType] = useState('');
   const [search, setSearch] = useState('');
   const [loading, setLoading] = useState(true);
+  const [explainingId, setExplainingId] = useState<number | null>(null);
   const [error, setError] = useState('');
 
   const fetchQuestions = async () => {
@@ -92,6 +94,36 @@ export function TeacherQuestionsPage() {
       setQuestions((prev) => prev.filter((q) => q.id !== id));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Lỗi xóa câu hỏi.');
+    }
+  };
+
+  const handleGenerateExplanation = async (id: number) => {
+    setError('');
+    setExplainingId(id);
+    try {
+      const res = await apiFetch(`/api/questions/${id}/generate-explanation`, {
+        method: 'POST',
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Không thể tạo giải thích đáp án bằng AI.');
+      setQuestions((prev) =>
+        prev.map((q) =>
+          q.id === id
+            ? {
+                ...q,
+                explanation: data.explanation ?? q.explanation,
+                statements:
+                  Array.isArray(data.statements) && data.statements.length > 0
+                    ? data.statements
+                    : q.statements,
+              }
+            : q,
+        ),
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Lỗi tạo giải thích đáp án.');
+    } finally {
+      setExplainingId(null);
     }
   };
 
@@ -283,9 +315,16 @@ export function TeacherQuestionsPage() {
                         key={stmt.id}
                         className="flex items-start justify-between gap-3 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-950/50"
                       >
-                        <div className="min-w-0">
-                          <span className="font-mono font-bold mr-1.5">{stmt.label})</span>
-                          <MathText text={stmt.content} />
+                        <div className="min-w-0 space-y-1">
+                          <div>
+                            <span className="font-mono font-bold mr-1.5">{stmt.label})</span>
+                            <MathText text={stmt.content} />
+                          </div>
+                          {stmt.explanation && (
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                              <MathText text={stmt.explanation} />
+                            </p>
+                          )}
                         </div>
                         <span
                           className={`shrink-0 px-2 py-0.5 rounded font-semibold text-xs ${
@@ -364,6 +403,36 @@ export function TeacherQuestionsPage() {
                     ))}
                   </div>
                 )}
+
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-300 flex flex-wrap items-start justify-between gap-2.5">
+                  <div className="min-w-0 flex-1 leading-relaxed">
+                    <strong className="text-slate-800 dark:text-slate-100">Giải thích: </strong>
+                    {q.explanation ? (
+                      <MathText text={q.explanation} />
+                    ) : (
+                      <span className="italic text-slate-400">Chưa có giải thích đáp án.</span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={explainingId === q.id}
+                    onClick={() => handleGenerateExplanation(q.id)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 text-[11px] font-semibold hover:bg-blue-100 dark:hover:bg-blue-900/50 disabled:opacity-50 shrink-0 whitespace-nowrap"
+                  >
+                    {explainingId === q.id ? (
+                      <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Sparkles className="w-3 h-3" aria-hidden="true" />
+                    )}
+                    <span>
+                      {explainingId === q.id
+                        ? 'Đang giải thích...'
+                        : q.explanation
+                          ? 'AI giải thích lại'
+                          : 'AI giải thích'}
+                    </span>
+                  </button>
+                </div>
               </article>
             ))}
           </div>

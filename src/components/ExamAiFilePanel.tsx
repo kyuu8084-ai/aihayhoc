@@ -82,6 +82,11 @@ interface BatchDetail {
   subjectName: string;
   chapter: string | null;
   targetCount: number;
+  config?: {
+    completedChunkIndices?: number[];
+    failedChunkIndices?: number[];
+    totalChunks?: number;
+  };
   progressStage: 'EXTRACTING' | 'ANALYZING' | 'GENERATING' | 'DONE' | 'FAILED';
   progressMessage: string | null;
   errorMessage: string | null;
@@ -158,7 +163,9 @@ export const ExamAiFilePanel = forwardRef<ExamAiFilePanelHandle, ExamAiFilePanel
     } | null>(null);
     const [savingEditId, setSavingEditId] = useState<number | null>(null);
     const [regeneratingId, setRegeneratingId] = useState<number | null>(null);
+    const [explainingId, setExplainingId] = useState<number | null>(null);
     const [savingBatch, setSavingBatch] = useState(false);
+    const [retryingBatch, setRetryingBatch] = useState(false);
     const [sourceModalQuestion, setSourceModalQuestion] = useState<GeneratedQuestionItem | null>(null);
     const [error, setError] = useState('');
     const [noticeMsg, setNoticeMsg] = useState('');
@@ -364,6 +371,31 @@ export const ExamAiFilePanel = forwardRef<ExamAiFilePanelHandle, ExamAiFilePanel
       }
     };
 
+    const handleRetryBatch = async () => {
+      if (!batchDetail) return;
+      setError('');
+      setNoticeMsg('');
+      setRetryingBatch(true);
+      try {
+        const res = await apiFetch(`/api/questions/generate-batches/${batchDetail.id}/retry`, {
+          method: 'POST',
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Không thể tiếp tục xử lý phiên này.');
+        if (data.resumeCount === 0) {
+          setNoticeMsg(data.message || 'Tất cả các phần của tài liệu đã được xử lý xong.');
+          await fetchBatchDetail(batchDetail.id, false);
+        } else {
+          setActiveBatchId(batchDetail.id);
+          setBatchDetail(data.batch);
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Không thể tiếp tục xử lý phiên này.');
+      } finally {
+        setRetryingBatch(false);
+      }
+    };
+
     const toggleSelectQuestion = (id: number) => {
       setSelectedIds((prev) => {
         const next = new Set(prev);
@@ -449,6 +481,41 @@ export const ExamAiFilePanel = forwardRef<ExamAiFilePanelHandle, ExamAiFilePanel
         setError(err instanceof Error ? err.message : 'Lỗi tạo lại câu hỏi.');
       } finally {
         setRegeneratingId(null);
+      }
+    };
+
+    const handleExplainSingle = async (questionId: number) => {
+      setError('');
+      setExplainingId(questionId);
+      try {
+        const res = await apiFetch(`/api/questions/generated/${questionId}/explain`, {
+          method: 'POST',
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Không thể tạo giải thích đáp án.');
+        const updated: GeneratedQuestionItem = data.question;
+        setQuestions((prev) => prev.map((q) => (q.id === questionId ? updated : q)));
+        if (editingId === questionId) {
+          setEditDraft((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  explanation: updated.explanation ?? '',
+                  statements:
+                    prev.type === 'TRUE_FALSE_GROUP' && updated.statements
+                      ? prev.statements.map((st, idx) => ({
+                          ...st,
+                          explanation: updated.statements?.[idx]?.explanation ?? st.explanation,
+                        }))
+                      : prev.statements,
+                }
+              : prev,
+          );
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Lỗi tạo giải thích đáp án.');
+      } finally {
+        setExplainingId(null);
       }
     };
 
@@ -797,10 +864,58 @@ export const ExamAiFilePanel = forwardRef<ExamAiFilePanelHandle, ExamAiFilePanel
               )}
 
               {batchDetail.status === 'FAILED' && (
-                <div role="alert" className="p-3 rounded-lg bg-red-50 dark:bg-red-950/50 text-xs text-red-700 dark:text-red-300">
-                  {batchDetail.errorMessage || 'Không thể xử lý tài liệu này.'}
+                <div
+                  role="alert"
+                  className="p-3 rounded-lg bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300 flex flex-wrap items-center justify-between gap-2"
+                >
+                  <div className="space-y-0.5 min-w-0">
+                    <p>{batchDetail.errorMessage || 'Không thể xử lý tài liệu này.'}</p>
+                    {questions.length > 0 && (
+                      <p className="text-red-800/80 dark:text-red-200/80">
+                        Đã giữ lại {questions.length} câu hỏi tạo trước đó.
+                      </p>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleRetryBatch}
+                    disabled={retryingBatch}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-700 hover:bg-red-800 text-white text-xs font-semibold disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${retryingBatch ? 'animate-spin' : ''}`} aria-hidden="true" />
+                    <span>
+                      {retryingBatch
+                        ? 'Đang khởi động...'
+                        : questions.length > 0
+                          ? 'Tạo tiếp phần còn lại'
+                          : 'Thử lại'}
+                    </span>
+                  </button>
                 </div>
               )}
+
+              {batchDetail.status === 'DONE' &&
+                (batchDetail.config?.failedChunkIndices?.length ?? 0) > 0 && (
+                  <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 text-xs text-amber-800 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
+                    <span className="min-w-0">
+                      {batchDetail.progressMessage ||
+                        `Còn ${batchDetail.config?.failedChunkIndices?.length ?? 0} phần chưa hoàn tất do AI tạm thời quá tải.`}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleRetryBatch}
+                      disabled={retryingBatch}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-700 hover:bg-amber-800 text-white text-xs font-semibold disabled:opacity-50 whitespace-nowrap shrink-0"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${retryingBatch ? 'animate-spin' : ''}`} aria-hidden="true" />
+                      <span>
+                        {retryingBatch
+                          ? 'Đang khởi động...'
+                          : `Tạo tiếp phần còn lại (${batchDetail.config?.failedChunkIndices?.length})`}
+                      </span>
+                    </button>
+                  </div>
+                )}
 
               {batchDetail.status === 'DONE' && (
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-100 dark:border-slate-800">
@@ -1042,6 +1157,31 @@ export const ExamAiFilePanel = forwardRef<ExamAiFilePanelHandle, ExamAiFilePanel
                               ))}
                             </div>
                           )}
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <label className="font-semibold text-[11px]">Giải thích đáp án</label>
+                              <button
+                                type="button"
+                                disabled={explainingId === q.id}
+                                onClick={() => handleExplainSingle(q.id)}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 text-[11px] font-semibold hover:bg-blue-100 disabled:opacity-50"
+                              >
+                                {explainingId === q.id ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                                ) : (
+                                  <Sparkles className="w-3 h-3" aria-hidden="true" />
+                                )}
+                                <span>{explainingId === q.id ? 'Đang tạo...' : 'AI giải thích'}</span>
+                              </button>
+                            </div>
+                            <textarea
+                              rows={2}
+                              value={editDraft.explanation}
+                              onChange={(e) => setEditDraft({ ...editDraft, explanation: e.target.value })}
+                              placeholder="Giải thích cụ thể lý do đáp án đúng..."
+                              className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
+                            />
+                          </div>
                           <div className="flex items-center justify-end gap-2">
                             <button
                               type="button"
@@ -1077,9 +1217,16 @@ export const ExamAiFilePanel = forwardRef<ExamAiFilePanelHandle, ExamAiFilePanel
                                   key={sIdx}
                                   className="flex items-start justify-between gap-2 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800"
                                 >
-                                  <div className="min-w-0">
-                                    <span className="font-mono font-bold mr-1">{stmt.label})</span>
-                                    <MathText text={stmt.content} />
+                                  <div className="min-w-0 space-y-0.5">
+                                    <div>
+                                      <span className="font-mono font-bold mr-1">{stmt.label})</span>
+                                      <MathText text={stmt.content} />
+                                    </div>
+                                    {stmt.explanation && (
+                                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                                        <MathText text={stmt.explanation} />
+                                      </p>
+                                    )}
                                   </div>
                                   <span
                                     className={`shrink-0 px-1.5 py-0.5 rounded font-semibold ${
@@ -1121,11 +1268,35 @@ export const ExamAiFilePanel = forwardRef<ExamAiFilePanelHandle, ExamAiFilePanel
                             </div>
                           )}
 
-                          {q.explanation && (
-                            <p className="text-[11px] text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-800/50 px-2.5 py-1.5 rounded-lg">
-                              <strong>Giải thích:</strong> <MathText text={q.explanation} />
-                            </p>
-                          )}
+                          <div className="text-[11px] text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-800/50 px-2.5 py-2 rounded-lg flex flex-wrap items-start justify-between gap-2">
+                            <div className="min-w-0 flex-1 leading-relaxed">
+                              <strong>Giải thích:</strong>{' '}
+                              {q.explanation ? (
+                                <MathText text={q.explanation} />
+                              ) : (
+                                <span className="italic text-slate-400">Chưa có giải thích.</span>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              disabled={explainingId === q.id}
+                              onClick={() => handleExplainSingle(q.id)}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 text-[11px] font-semibold hover:bg-blue-100 disabled:opacity-50 shrink-0 whitespace-nowrap"
+                            >
+                              {explainingId === q.id ? (
+                                <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                              ) : (
+                                <Sparkles className="w-3 h-3" aria-hidden="true" />
+                              )}
+                              <span>
+                                {explainingId === q.id
+                                  ? 'Đang tạo...'
+                                  : q.explanation
+                                    ? 'AI giải thích lại'
+                                    : 'AI giải thích'}
+                              </span>
+                            </button>
+                          </div>
                         </div>
                       )}
                     </article>

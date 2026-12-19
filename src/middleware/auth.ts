@@ -27,6 +27,22 @@ export function isConfiguredAdminEmail(email: string): boolean {
   return normalized === DEFAULT_ADMIN_EMAIL || (Boolean(envEmail) && normalized === envEmail);
 }
 
+const JWT_PART_RE = /^[A-Za-z0-9\-_]+$/;
+
+function isJwtFormat(token: string): boolean {
+  const parts = token.split('.');
+  return parts.length === 3 && parts.every((p) => p.length > 0 && JWT_PART_RE.test(p));
+}
+
+const EXPECTED_AUTH_ERROR_CODES = new Set([
+  'auth/argument-error',
+  'auth/id-token-expired',
+  'auth/id-token-revoked',
+  'auth/invalid-id-token',
+  'auth/user-disabled',
+  'auth/user-not-found',
+]);
+
 export const requireAuth = async (
   req: AuthRequest,
   res: Response,
@@ -39,12 +55,12 @@ export const requireAuth = async (
   }
 
   const token = authHeader.slice('Bearer '.length).trim();
-  if (!token) {
+  if (!token || token === 'null' || token === 'undefined') {
     res.status(401).json({ error: 'Token xác thực không hợp lệ.' });
     return;
   }
 
-  // 1. Check custom HMAC session token first (contains a single dot)
+  // 1. Check custom HMAC session token first (contains a single dot: payload.signature)
   const localPayload = verifySessionToken(token);
   if (localPayload) {
     try {
@@ -76,7 +92,13 @@ export const requireAuth = async (
     }
   }
 
-  // 2. Verify Firebase ID Token (Google Sign-In)
+  // Do not pass invalid/expired 2-part local session tokens or malformed strings into Firebase Admin verifyIdToken
+  if (!isJwtFormat(token)) {
+    res.status(401).json({ error: 'Phiên đăng nhập không hợp lệ hoặc đã hết hạn.' });
+    return;
+  }
+
+  // 2. Verify Firebase ID Token (Google Sign-In 3-part JWT)
   try {
     const decoded = await adminAuth.verifyIdToken(token);
     const email = (decoded.email ?? '').trim().toLowerCase();
@@ -142,7 +164,13 @@ export const requireAuth = async (
     };
     next();
   } catch (error) {
-    console.error('Auth verification failed:', error);
+    const code =
+      error && typeof error === 'object' && 'code' in error
+        ? String((error as { code?: unknown }).code)
+        : '';
+    if (!EXPECTED_AUTH_ERROR_CODES.has(code)) {
+      console.error('Auth verification failed:', error);
+    }
     res.status(401).json({ error: 'Phiên đăng nhập không hợp lệ hoặc đã hết hạn.' });
   }
 };

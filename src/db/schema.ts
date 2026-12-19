@@ -480,6 +480,10 @@ export interface GeneratedBatchConfig {
   scopeMode: 'FULL' | 'EXCERPT' | 'PAGES';
   pageRange?: string;
   customExcerpt?: string;
+  completedChunkIndices?: number[];
+  failedChunkIndices?: number[];
+  totalChunks?: number;
+  usedOcr?: boolean;
 }
 
 export interface GeneratedQuestionOption {
