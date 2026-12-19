@@ -10,6 +10,7 @@ export interface AuthUser {
   email: string;
   role: UserRole;
   avatarUrl: string | null;
+  leaderboardAnonymous?: boolean;
 }
 
 interface AuthState {

@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
+  BarChart2,
   BarChart3,
   Bell,
   BookMarked,
@@ -18,12 +19,14 @@ import {
   Moon,
   Shield,
   Sun,
+  Target,
   User,
   Users,
   X,
 } from 'lucide-react';
 import { useAuthStore } from '../stores/authStore';
 import { formatDateTimeVi, formatRoleLabel } from './Labels';
+import { OfflineIndicator, PWAInstallButton } from './PWAInstallButton';
 
 interface AppShellProps {
   title: string;
@@ -94,6 +97,7 @@ export function AppShell({ title, breadcrumb, action, children }: AppShellProps)
 
   const studentNav: NavItem[] = [
     { to: '/dashboard', label: 'Bảng điều khiển', icon: BookOpen },
+    { to: '/student/progress-map', label: 'Bản đồ năng lực', icon: Target },
     { to: '/courses', label: 'Khóa học', icon: Layers },
     { to: '/join-class', label: 'Tham gia lớp', icon: KeyRound },
     { to: '/history', label: 'Lịch sử làm bài', icon: History },
@@ -104,6 +108,7 @@ export function AppShell({ title, breadcrumb, action, children }: AppShellProps)
     { to: '/teacher/dashboard', label: 'Tổng quan', icon: BarChart3 },
     { to: '/teacher/questions', label: 'Ngân hàng câu hỏi', icon: Database },
     { to: '/teacher/exams', label: 'Đề thi', icon: ClipboardList },
+    { to: '/teacher/item-analysis', label: 'Chất lượng câu hỏi', icon: BarChart2 },
     { to: '/teacher/courses', label: 'Khóa học', icon: Layers },
     { to: '/teacher/library', label: 'Thư viện chia sẻ', icon: BookMarked },
     { to: '/teacher/classes', label: 'Lớp học', icon: Users },
@@ -116,6 +121,7 @@ export function AppShell({ title, breadcrumb, action, children }: AppShellProps)
     { to: '/admin/organization', label: 'Trường học & Tổ chức', icon: Building2 },
     { to: '/teacher/questions', label: 'Ngân hàng câu hỏi', icon: Database },
     { to: '/teacher/exams', label: 'Đề thi', icon: ClipboardList },
+    { to: '/teacher/item-analysis', label: 'Chất lượng câu hỏi', icon: BarChart2 },
     { to: '/teacher/courses', label: 'Khóa học', icon: Layers },
     { to: '/teacher/library', label: 'Thư viện chia sẻ', icon: BookMarked },
     { to: '/teacher/classes', label: 'Lớp học', icon: Users },
@@ -206,6 +212,12 @@ export function AppShell({ title, breadcrumb, action, children }: AppShellProps)
                 {formatRoleLabel(user.role)} · {user.email}
               </p>
             </div>
+            <Link
+              to="/privacy"
+              className="block px-3.5 py-1.5 text-xs text-slate-500 dark:text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 transition-colors"
+            >
+              Chính sách bảo mật
+            </Link>
             <button
               type="button"
               onClick={handleLogout}
@@ -348,6 +360,7 @@ export function AppShell({ title, breadcrumb, action, children }: AppShellProps)
               </div>
             )}
 
+            <PWAInstallButton />
             <button
               type="button"
               onClick={toggleDarkMode}
@@ -363,6 +376,7 @@ export function AppShell({ title, breadcrumb, action, children }: AppShellProps)
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto">
           {children}
         </main>
+        <OfflineIndicator />
       </div>
     </div>
   );

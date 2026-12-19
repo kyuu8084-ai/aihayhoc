@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ArrowRight, BookOpen, Clock, GraduationCap, KeyRound } from 'lucide-react';
+import { ArrowRight, BookOpen, Clock, GraduationCap, KeyRound, Target } from 'lucide-react';
 import { AppShell } from '../components/AppShell';
 import { formatAvailability, formatDateTimeVi, formatExamMode } from '../components/Labels';
 import { useAuthStore } from '../stores/authStore';
@@ -81,7 +81,14 @@ export function StudentDashboard() {
       title="Bảng điều khiển học sinh"
       breadcrumb="Học tập & Ôn thi"
       action={
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-2 shrink-0 flex-wrap justify-end">
+          <Link
+            to="/student/progress-map"
+            className="inline-flex items-center gap-2 px-3.5 py-2 text-xs sm:text-sm font-semibold rounded-lg border border-emerald-300 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 whitespace-nowrap"
+          >
+            <Target className="w-4 h-4" aria-hidden="true" />
+            <span>Bản đồ năng lực</span>
+          </Link>
           <Link
             to="/courses"
             className="inline-flex items-center gap-2 px-3.5 py-2 text-xs sm:text-sm font-semibold rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"

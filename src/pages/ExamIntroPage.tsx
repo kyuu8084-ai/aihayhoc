@@ -3,6 +3,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   AlertTriangle,
   ArrowLeft,
+  CalendarPlus,
   Camera,
   Clock,
   FilePenLine,
@@ -381,7 +382,17 @@ export function ExamIntroPage() {
               <span aria-hidden="true">·</span>
               <span>GV: {exam.teacherName}</span>
             </div>
-            <h2 className="text-2xl font-bold text-slate-900 dark:text-white">{exam.title}</h2>
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <h2 className="text-2xl font-bold text-slate-900 dark:text-white">{exam.title}</h2>
+              <a
+                href={`/api/exams/${exam.id}/calendar.ics`}
+                download
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold shrink-0"
+              >
+                <CalendarPlus className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Thêm vào lịch (.ics)</span>
+              </a>
+            </div>
             {exam.description && (
               <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
                 {exam.description}

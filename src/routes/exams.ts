@@ -120,6 +120,9 @@ const createExamSchema = z.object({
     })
     .optional()
     .nullable(),
+  aiTutorEnabled: z.boolean().optional(),
+  gamificationEnabled: z.boolean().optional(),
+  leaderboardPublic: z.boolean().optional(),
   isPublicLibrary: z.boolean().optional(),
   gradeLevel: z.string().trim().max(40).optional().nullable(),
   schoolYear: z.string().trim().max(40).optional().nullable(),
@@ -506,6 +509,9 @@ router.post('/exams', requireAuth, requireRole('TEACHER', 'ADMIN'), async (req: 
           maxAttempts: data.maxAttempts,
           examMode: data.examFormat === 'ESSAY' ? 'EXAM' : data.examMode,
           practiceConfig: normalizePracticeConfig(data.practiceConfig ?? undefined),
+          aiTutorEnabled: data.aiTutorEnabled ?? (data.examMode === 'PRACTICE'),
+          gamificationEnabled: data.gamificationEnabled ?? true,
+          leaderboardPublic: data.leaderboardPublic ?? true,
           isPublicLibrary: Boolean(data.isPublicLibrary),
           gradeLevel: data.gradeLevel || null,
           schoolYear: data.schoolYear || null,
@@ -948,6 +954,9 @@ router.patch('/exams/:id', requireAuth, requireRole('TEACHER', 'ADMIN'), async (
           maxAttempts: data.maxAttempts ?? existing.maxAttempts,
           examMode: resolvedExamFormat === 'ESSAY' ? 'EXAM' : data.examMode ?? existing.examMode,
           practiceConfig: nextPracticeConfig,
+          aiTutorEnabled: data.aiTutorEnabled ?? existing.aiTutorEnabled,
+          gamificationEnabled: data.gamificationEnabled ?? existing.gamificationEnabled,
+          leaderboardPublic: data.leaderboardPublic ?? existing.leaderboardPublic,
           isPublicLibrary: data.isPublicLibrary ?? existing.isPublicLibrary,
           gradeLevel:
             data.gradeLevel === undefined ? existing.gradeLevel : data.gradeLevel || null,

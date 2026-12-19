@@ -25,6 +25,11 @@ import {
   formatQuestionType,
 } from '../components/Labels';
 import { useAuthStore } from '../stores/authStore';
+import {
+  CollaborationTab,
+  SimilarityReportTab,
+  TutorLogsTab,
+} from '../components/ExamReportExtraTabs';
 
 interface ReportPayload {
   exam: {
@@ -160,7 +165,9 @@ export function TeacherExamReportPage() {
   const { id } = useParams();
   const { apiFetch } = useAuthStore();
 
-  const [activeTab, setActiveTab] = useState<'EXAM' | 'PRACTICE' | 'PROCTORING'>('EXAM');
+  const [activeTab, setActiveTab] = useState<
+    'EXAM' | 'PRACTICE' | 'PROCTORING' | 'SIMILARITY' | 'TUTOR_LOGS' | 'COLLAB'
+  >('EXAM');
   const [report, setReport] = useState<ReportPayload | null>(null);
   const [practiceReport, setPracticeReport] = useState<PracticeReportPayload | null>(null);
   const [proctoringReport, setProctoringReport] = useState<ProctoringReportPayload | null>(null);
@@ -365,6 +372,39 @@ export function TeacherExamReportPage() {
                 >
                   Giám sát ({proctoringReport?.summary.totalSessions ?? 0})
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('SIMILARITY')}
+                  className={`px-3.5 py-1.5 text-xs font-semibold rounded-md transition-colors ${
+                    activeTab === 'SIMILARITY'
+                      ? 'bg-white dark:bg-slate-900 text-rose-700 dark:text-rose-400 shadow-sm'
+                      : 'text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  Tương đồng
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('TUTOR_LOGS')}
+                  className={`px-3.5 py-1.5 text-xs font-semibold rounded-md transition-colors ${
+                    activeTab === 'TUTOR_LOGS'
+                      ? 'bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-400 shadow-sm'
+                      : 'text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  AI Gia sư
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('COLLAB')}
+                  className={`px-3.5 py-1.5 text-xs font-semibold rounded-md transition-colors ${
+                    activeTab === 'COLLAB'
+                      ? 'bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-400 shadow-sm'
+                      : 'text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  Duyệt &amp; Phiên bản
+                </button>
               </div>
 
               <Link
@@ -377,7 +417,13 @@ export function TeacherExamReportPage() {
             </div>
           </div>
 
-          {activeTab === 'PROCTORING' ? (
+          {activeTab === 'SIMILARITY' && id ? (
+            <SimilarityReportTab examId={id} />
+          ) : activeTab === 'TUTOR_LOGS' && id ? (
+            <TutorLogsTab examId={id} />
+          ) : activeTab === 'COLLAB' && id ? (
+            <CollaborationTab examId={id} />
+          ) : activeTab === 'PROCTORING' ? (
             !proctoringReport ? (
               <div className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-sm text-slate-500">
                 Chưa có dữ liệu giám sát cho đề thi này.

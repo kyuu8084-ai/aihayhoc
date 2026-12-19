@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Copy, Plus, Trash2, UserPlus, Users } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { Copy, Plus, Target, Trash2, UserPlus, Users } from 'lucide-react';
 import { AppShell } from '../components/AppShell';
 import { formatDateTimeVi } from '../components/Labels';
 import { useAuthStore } from '../stores/authStore';
@@ -221,17 +222,26 @@ export function TeacherClassesPage() {
                       </button>
                     </div>
 
-                    <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-400 pt-2 border-t border-slate-100 dark:border-slate-800">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 pt-2 border-t border-slate-100 dark:border-slate-800">
                       <span className="font-mono tabular-nums">
                         {cls.memberCount} học sinh · {cls.examCount} đề thi
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => loadMembers(cls)}
-                        className="font-semibold text-blue-700 dark:text-blue-400 hover:underline"
-                      >
-                        Quản lý học sinh
-                      </button>
+                      <div className="flex items-center gap-3">
+                        <Link
+                          to={`/teacher/classes/${cls.id}/skill-overview`}
+                          className="inline-flex items-center gap-1 font-semibold text-emerald-700 dark:text-emerald-400 hover:underline"
+                        >
+                          <Target className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>Bản đồ năng lực</span>
+                        </Link>
+                        <button
+                          type="button"
+                          onClick={() => loadMembers(cls)}
+                          className="font-semibold text-blue-700 dark:text-blue-400 hover:underline"
+                        >
+                          Quản lý học sinh
+                        </button>
+                      </div>
                     </div>
                   </div>
                 ))

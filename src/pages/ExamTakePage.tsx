@@ -15,6 +15,7 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
+import { AccessibilityToolbar } from '../components/AccessibilityToolbar';
 import { HotspotQuestionControl, MatchingQuestionControl } from '../components/InteractiveQuestionTypes';
 import { MathText } from '../components/MathText';
 import { ResilientImage } from '../components/ResilientImage';
@@ -946,6 +947,12 @@ export function ExamTakePage() {
               <span>{isCurrentFlagged ? 'Đã đánh dấu xem lại' : 'Đánh dấu xem lại'}</span>
             </button>
           </div>
+
+          <AccessibilityToolbar
+            readAloudText={`${currentQuestion.content} ${(currentQuestion.options ?? [])
+              .map((o, idx) => `${optionLetters[idx] ?? idx + 1}: ${o.content}`)
+              .join('. ')}`}
+          />
 
           {currentQuestion.group && (
             <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-1.5">

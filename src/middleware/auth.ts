@@ -13,6 +13,7 @@ export interface AuthenticatedUser {
   email: string;
   role: UserRole;
   avatarUrl: string | null;
+  leaderboardAnonymous?: boolean;
 }
 
 export interface AuthRequest extends Request {
@@ -82,6 +83,7 @@ export const requireAuth = async (
         email: dbUser.email,
         role: dbUser.role as UserRole,
         avatarUrl: dbUser.avatarUrl,
+        leaderboardAnonymous: dbUser.leaderboardAnonymous,
       };
       next();
       return;
@@ -161,6 +163,7 @@ export const requireAuth = async (
       email: dbUser.email,
       role: dbUser.role as UserRole,
       avatarUrl: dbUser.avatarUrl,
+      leaderboardAnonymous: dbUser.leaderboardAnonymous,
     };
     next();
   } catch (error) {
@@ -206,6 +209,7 @@ export const optionalAuth = async (
           email: dbUser.email,
           role: dbUser.role as UserRole,
           avatarUrl: dbUser.avatarUrl,
+          leaderboardAnonymous: dbUser.leaderboardAnonymous,
         };
       }
     } catch {

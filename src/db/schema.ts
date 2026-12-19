@@ -11,6 +11,13 @@ import {
   uniqueIndex,
 } from 'drizzle-orm/pg-core';
 
+export interface AccessibilityPrefs {
+  fontScale: number; // 0.9 - 1.4
+  dyslexiaFont: boolean;
+  highContrast: boolean;
+  ttsRate: number; // 0.7 - 1.4
+}
+
 export interface PracticeConfig {
   allowRetryUntilCorrect: boolean;
   excludeWrongOptionAfterFail: boolean;
@@ -68,6 +75,11 @@ export const users = pgTable('users', {
   passwordHash: text('password_hash'),
   role: text('role').notNull().default('STUDENT'), // 'ADMIN' | 'TEACHER' | 'STUDENT' | 'PARENT'
   avatarUrl: text('avatar_url'),
+  leaderboardAnonymous: boolean('leaderboard_anonymous').notNull().default(false),
+  isMinor: boolean('is_minor').notNull().default(false),
+  cameraConsentAcceptedAt: timestamp('camera_consent_accepted_at'),
+  deletionRequestedAt: timestamp('deletion_requested_at'),
+  accessibilityPrefs: jsonb('accessibility_prefs').$type<AccessibilityPrefs | null>(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
@@ -175,6 +187,10 @@ export const classes = pgTable('classes', {
   teacherId: integer('teacher_id')
     .references(() => users.id, { onDelete: 'cascade' })
     .notNull(),
+  gamificationEnabled: boolean('gamification_enabled').notNull().default(true),
+  leaderboardEnabled: boolean('leaderboard_enabled').notNull().default(true),
+  parentCameraConsentRequired: boolean('parent_camera_consent_required').notNull().default(true),
+  parentCameraConsentGranted: boolean('parent_camera_consent_granted').notNull().default(false),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
@@ -235,6 +251,10 @@ export const exams = pgTable('exams', {
   maxAttempts: integer('max_attempts').notNull().default(1),
   examMode: text('exam_mode').notNull().default('EXAM'), // 'EXAM' | 'PRACTICE' | 'BOTH'
   practiceConfig: jsonb('practice_config').$type<PracticeConfig | null>(),
+  aiTutorEnabled: boolean('ai_tutor_enabled').notNull().default(false),
+  gamificationEnabled: boolean('gamification_enabled').notNull().default(true),
+  leaderboardPublic: boolean('leaderboard_public').notNull().default(true),
+  version: integer('version').notNull().default(1),
   isPublicLibrary: boolean('is_public_library').notNull().default(false),
   gradeLevel: text('grade_level'),
   schoolYear: text('school_year'),
@@ -450,6 +470,7 @@ export const notifications = pgTable('notifications', {
   userId: integer('user_id')
     .references(() => users.id, { onDelete: 'cascade' })
     .notNull(),
+  type: text('type').notNull().default('GENERAL'), // 'DEADLINE_24H' | 'DEADLINE_1H' | 'GRADE_PUBLISHED' | 'EXAM_UPCOMING' | 'TEACHER_BROADCAST' | 'EXAM_REVIEW' | 'GENERAL'
   title: text('title').notNull(),
   body: text('body').notNull(),
   linkUrl: text('link_url'),
@@ -543,6 +564,180 @@ export const generatedQuestions = pgTable('generated_questions', {
   chunkText: text('chunk_text'),
   reviewStatus: text('review_status').notNull().default('PENDING'), // 'PENDING' | 'APPROVED' | 'REJECTED' | 'EDITED'
   savedQuestionId: integer('saved_question_id').references(() => questions.id, { onDelete: 'set null' }),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+// ================= MODULE M: Adaptive Learning / Knowledge Map =================
+export const skillTags = pgTable(
+  'skill_tags',
+  {
+    id: serial('id').primaryKey(),
+    name: text('name').notNull(),
+    subjectId: integer('subject_id')
+      .references(() => subjects.id, { onDelete: 'cascade' })
+      .notNull(),
+    description: text('description'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [uniqueIndex('skill_tags_subject_name_idx').on(table.subjectId, table.name)],
+);
+
+export const questionSkills = pgTable(
+  'question_skills',
+  {
+    id: serial('id').primaryKey(),
+    questionId: integer('question_id')
+      .references(() => questions.id, { onDelete: 'cascade' })
+      .notNull(),
+    skillTagId: integer('skill_tag_id')
+      .references(() => skillTags.id, { onDelete: 'cascade' })
+      .notNull(),
+  },
+  (table) => [uniqueIndex('question_skills_unique_idx').on(table.questionId, table.skillTagId)],
+);
+
+export const studentMastery = pgTable(
+  'student_mastery',
+  {
+    id: serial('id').primaryKey(),
+    studentId: integer('student_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    skillTagId: integer('skill_tag_id')
+      .references(() => skillTags.id, { onDelete: 'cascade' })
+      .notNull(),
+    masteryScore: doublePrecision('mastery_score').notNull().default(50),
+    attemptsCount: integer('attempts_count').notNull().default(0),
+    correctCount: integer('correct_count').notNull().default(0),
+    lastUpdated: timestamp('last_updated').defaultNow().notNull(),
+  },
+  (table) => [uniqueIndex('student_mastery_unique_idx').on(table.studentId, table.skillTagId)],
+);
+
+export interface AdaptiveAttemptEntry {
+  selectedValues: string[];
+  isCorrect: boolean;
+  wrongAttempts: number;
+  answeredAt: string;
+}
+
+export const adaptivePracticeSessions = pgTable('adaptive_practice_sessions', {
+  id: serial('id').primaryKey(),
+  studentId: integer('student_id')
+    .references(() => users.id, { onDelete: 'cascade' })
+    .notNull(),
+  subjectId: integer('subject_id').references(() => subjects.id, { onDelete: 'set null' }),
+  questionIds: jsonb('question_ids').$type<number[]>().notNull().default([]),
+  attempts: jsonb('attempts').$type<Record<string, AdaptiveAttemptEntry>>().notNull().default({}),
+  status: text('status').notNull().default('IN_PROGRESS'), // 'IN_PROGRESS' | 'COMPLETED'
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  completedAt: timestamp('completed_at'),
+});
+
+// ================= MODULE N: AI Tutor ("Explain-Why") Logs =================
+export const aiTutorLogs = pgTable('ai_tutor_logs', {
+  id: serial('id').primaryKey(),
+  examId: integer('exam_id').references(() => exams.id, { onDelete: 'cascade' }),
+  questionId: integer('question_id')
+    .references(() => questions.id, { onDelete: 'cascade' })
+    .notNull(),
+  userId: integer('user_id').references(() => users.id, { onDelete: 'set null' }),
+  questionAsked: text('question_asked').notNull(),
+  aiResponse: text('ai_response').notNull(),
+  contextMode: text('context_mode').notNull().default('PRACTICE'), // 'PRACTICE' | 'RESULT' | 'ADAPTIVE'
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+// ================= MODULE O: Gamification =================
+export const studentGamification = pgTable('student_gamification', {
+  studentId: integer('student_id')
+    .primaryKey()
+    .references(() => users.id, { onDelete: 'cascade' }),
+  xp: integer('xp').notNull().default(0),
+  currentStreak: integer('current_streak').notNull().default(0),
+  longestStreak: integer('longest_streak').notNull().default(0),
+  questionsAnswered: integer('questions_answered').notNull().default(0),
+  lastActiveDate: text('last_active_date'), // 'YYYY-MM-DD'
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const studentBadges = pgTable(
+  'student_badges',
+  {
+    id: serial('id').primaryKey(),
+    studentId: integer('student_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    badgeKey: text('badge_key').notNull(),
+    title: text('title').notNull(),
+    description: text('description').notNull(),
+    unlockedAt: timestamp('unlocked_at').defaultNow().notNull(),
+  },
+  (table) => [uniqueIndex('student_badges_unique_idx').on(table.studentId, table.badgeKey)],
+);
+
+// ================= MODULE S: Teacher Collaboration =================
+export const examReviews = pgTable('exam_reviews', {
+  id: serial('id').primaryKey(),
+  examId: integer('exam_id')
+    .references(() => exams.id, { onDelete: 'cascade' })
+    .notNull(),
+  reviewerId: integer('reviewer_id')
+    .references(() => users.id, { onDelete: 'cascade' })
+    .notNull(),
+  status: text('status').notNull(), // 'APPROVED' | 'REJECTED' | 'NEEDS_CHANGES'
+  comment: text('comment'),
+  reviewedAt: timestamp('reviewed_at').defaultNow().notNull(),
+});
+
+export const examComments = pgTable('exam_comments', {
+  id: serial('id').primaryKey(),
+  examId: integer('exam_id')
+    .references(() => exams.id, { onDelete: 'cascade' })
+    .notNull(),
+  questionId: integer('question_id').references(() => questions.id, { onDelete: 'cascade' }),
+  authorId: integer('author_id')
+    .references(() => users.id, { onDelete: 'cascade' })
+    .notNull(),
+  content: text('content').notNull(),
+  resolved: boolean('resolved').notNull().default(false),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const examVersions = pgTable('exam_versions', {
+  id: serial('id').primaryKey(),
+  examId: integer('exam_id')
+    .references(() => exams.id, { onDelete: 'cascade' })
+    .notNull(),
+  version: integer('version').notNull(),
+  editedById: integer('edited_by_id').references(() => users.id, { onDelete: 'set null' }),
+  summary: text('summary').notNull(),
+  snapshot: jsonb('snapshot').$type<Record<string, unknown>>().notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+// ================= MODULE T: Item Analysis =================
+export const questionStats = pgTable('question_stats', {
+  questionId: integer('question_id')
+    .primaryKey()
+    .references(() => questions.id, { onDelete: 'cascade' }),
+  timesUsed: integer('times_used').notNull().default(0),
+  correctRate: doublePrecision('correct_rate'),
+  discriminationIndex: doublePrecision('discrimination_index'),
+  qualityFlag: text('quality_flag').notNull().default('INSUFFICIENT_DATA'), // 'GOOD' | 'REVIEW' | 'INSUFFICIENT_DATA'
+  warningNote: text('warning_note'),
+  lastCalculated: timestamp('last_calculated'),
+});
+
+// ================= MODULE V: Data Privacy Dispute Holds =================
+export const proctoringDisputeHolds = pgTable('proctoring_dispute_holds', {
+  id: serial('id').primaryKey(),
+  submissionId: integer('submission_id')
+    .references(() => submissions.id, { onDelete: 'cascade' })
+    .notNull(),
+  reason: text('reason').notNull(),
+  active: boolean('active').notNull().default(true),
+  createdById: integer('created_by_id').references(() => users.id, { onDelete: 'set null' }),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
@@ -747,4 +942,48 @@ export const generatedBatchesRelations = relations(generatedBatches, ({ one, man
 export const generatedQuestionsRelations = relations(generatedQuestions, ({ one }) => ({
   batch: one(generatedBatches, { fields: [generatedQuestions.batchId], references: [generatedBatches.id] }),
   savedQuestion: one(questions, { fields: [generatedQuestions.savedQuestionId], references: [questions.id] }),
+}));
+
+export const skillTagsRelations = relations(skillTags, ({ one, many }) => ({
+  subject: one(subjects, { fields: [skillTags.subjectId], references: [subjects.id] }),
+  questionSkills: many(questionSkills),
+  studentMasteries: many(studentMastery),
+}));
+
+export const questionSkillsRelations = relations(questionSkills, ({ one }) => ({
+  question: one(questions, { fields: [questionSkills.questionId], references: [questions.id] }),
+  skillTag: one(skillTags, { fields: [questionSkills.skillTagId], references: [skillTags.id] }),
+}));
+
+export const studentMasteryRelations = relations(studentMastery, ({ one }) => ({
+  student: one(users, { fields: [studentMastery.studentId], references: [users.id] }),
+  skillTag: one(skillTags, { fields: [studentMastery.skillTagId], references: [skillTags.id] }),
+}));
+
+export const studentGamificationRelations = relations(studentGamification, ({ one }) => ({
+  student: one(users, { fields: [studentGamification.studentId], references: [users.id] }),
+}));
+
+export const studentBadgesRelations = relations(studentBadges, ({ one }) => ({
+  student: one(users, { fields: [studentBadges.studentId], references: [users.id] }),
+}));
+
+export const examReviewsRelations = relations(examReviews, ({ one }) => ({
+  exam: one(exams, { fields: [examReviews.examId], references: [exams.id] }),
+  reviewer: one(users, { fields: [examReviews.reviewerId], references: [users.id] }),
+}));
+
+export const examCommentsRelations = relations(examComments, ({ one }) => ({
+  exam: one(exams, { fields: [examComments.examId], references: [exams.id] }),
+  question: one(questions, { fields: [examComments.questionId], references: [questions.id] }),
+  author: one(users, { fields: [examComments.authorId], references: [users.id] }),
+}));
+
+export const examVersionsRelations = relations(examVersions, ({ one }) => ({
+  exam: one(exams, { fields: [examVersions.examId], references: [exams.id] }),
+  editedBy: one(users, { fields: [examVersions.editedById], references: [users.id] }),
+}));
+
+export const questionStatsRelations = relations(questionStats, ({ one }) => ({
+  question: one(questions, { fields: [questionStats.questionId], references: [questions.id] }),
 }));

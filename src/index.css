@@ -49,3 +49,29 @@
     animation: none;
   }
 }
+
+.font-dyslexia,
+.font-dyslexia body,
+.font-dyslexia button,
+.font-dyslexia input,
+.font-dyslexia textarea {
+  font-family: 'Verdana', 'Tahoma', 'Plus Jakarta Sans', sans-serif;
+  letter-spacing: 0.03em;
+  word-spacing: 0.12em;
+  line-height: 1.75;
+}
+
+.high-contrast {
+  filter: contrast(1.22);
+}
+
+.high-contrast body {
+  background-color: #ffffff;
+  color: #000000;
+}
+
+.high-contrast.dark body {
+  background-color: #000000;
+  color: #ffffff;
+}
+

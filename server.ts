@@ -19,6 +19,9 @@ import libraryRoutes from './src/routes/library.ts';
 import coursesRoutes from './src/routes/courses.ts';
 import parentRoutes from './src/routes/parent.ts';
 import organizationRoutes from './src/routes/organization.ts';
+import adaptiveRoutes from './src/routes/adaptive.ts';
+import qualityAndCollabRoutes from './src/routes/qualityAndCollab.ts';
+import platformFeaturesRoutes from './src/routes/platformFeatures.ts';
 
 const app = express();
 const PORT = Number(process.env['PORT'] || 3000);
@@ -86,6 +89,9 @@ app.use('/api', libraryRoutes);
 app.use('/api', coursesRoutes);
 app.use('/api', parentRoutes);
 app.use('/api', organizationRoutes);
+app.use('/api', adaptiveRoutes);
+app.use('/api', qualityAndCollabRoutes);
+app.use('/api', platformFeaturesRoutes);
 app.use('/api', examRoutes);
 app.use('/api', adminRoutes);
 

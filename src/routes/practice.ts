@@ -21,6 +21,7 @@ import {
   users,
 } from '../db/schema.ts';
 import { loadQuestionRelations, sanitizeMatchingAndHotspotForAttempt } from '../lib/question-loader.ts';
+import { awardPracticeGamification, updateStudentMasteryForQuestion } from '../lib/adaptive.ts';
 import { optionalAuth, requireAuth, requireRole, type AuthRequest } from '../middleware/auth.ts';
 import {
   buildRetryRoundQuestionIds,
@@ -381,6 +382,8 @@ router.get('/practice/:sessionId', optionalAuth, async (req: AuthRequest, res) =
         shuffleOptions: exams.shuffleOptions,
         practiceConfig: exams.practiceConfig,
         trueFalseScoringTable: exams.trueFalseScoringTable,
+        aiTutorEnabled: exams.aiTutorEnabled,
+        gamificationEnabled: exams.gamificationEnabled,
       })
       .from(exams)
       .innerJoin(subjects, eq(exams.subjectId, subjects.id))
@@ -704,6 +707,23 @@ router.post('/practice/:sessionId/check', optionalAuth, async (req: AuthRequest,
       const initialCount = await resolveInitialRoundCount(session, allResults.length);
       const summary = summarizePracticeRound(allResults, initialCount);
 
+      let gamification = null;
+      if (session.studentId) {
+        updateStudentMasteryForQuestion({
+          studentId: session.studentId,
+          questionId,
+          isCorrect: true,
+          wrongAttempts: resultRow.wrongAttempts,
+        }).catch(() => {});
+        if (exam.gamificationEnabled !== false) {
+          gamification = await awardPracticeGamification({
+            studentId: session.studentId,
+            wrongAttempts: resultRow.wrongAttempts,
+            roundCompleted: allPassed,
+          }).catch(() => null);
+        }
+      }
+
       res.json({
         isCorrect: true,
         wrongAttempts: resultRow.wrongAttempts,
@@ -729,6 +749,7 @@ router.post('/practice/:sessionId/check', optionalAuth, async (req: AuthRequest,
         hotspots: question.type === 'IMAGE_HOTSPOT' ? qSpots : undefined,
         sessionCompleted: allPassed,
         summary,
+        gamification,
       });
       return;
     }

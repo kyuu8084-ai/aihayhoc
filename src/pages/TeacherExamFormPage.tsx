@@ -98,6 +98,8 @@ export function TeacherExamFormPage() {
 
   const [showResultMode, setShowResultMode] = useState<'IMMEDIATE' | 'AFTER_CLOSE' | 'MANUAL'>('IMMEDIATE');
   const [showLeaderboard, setShowLeaderboard] = useState(true);
+  const [aiTutorEnabled, setAiTutorEnabled] = useState(true);
+  const [gamificationEnabled, setGamificationEnabled] = useState(true);
   const [openAt, setOpenAt] = useState('');
   const [closeAt, setCloseAt] = useState('');
 
@@ -195,6 +197,8 @@ export function TeacherExamFormPage() {
           setShuffleMode((ex.shuffleMode as ShuffleMode) || 'FULL');
           setShowResultMode(ex.showResultMode || 'IMMEDIATE');
           setShowLeaderboard(ex.showLeaderboard !== false);
+          setAiTutorEnabled(ex.aiTutorEnabled !== false);
+          setGamificationEnabled(ex.gamificationEnabled !== false);
           setOpenAt(toDatetimeLocalValue(ex.openAt));
           setCloseAt(toDatetimeLocalValue(ex.closeAt));
           setHasPassword(Boolean(ex.hasPassword));
@@ -416,6 +420,8 @@ export function TeacherExamFormPage() {
         questionGroupMap: Object.keys(groupMapPayload).length > 0 ? groupMapPayload : undefined,
         showResultMode,
         showLeaderboard,
+        aiTutorEnabled,
+        gamificationEnabled,
         isPublicLibrary,
         gradeLevel: isPublicLibrary ? gradeLevel : null,
         schoolYear: isPublicLibrary ? schoolYear : null,
@@ -945,6 +951,24 @@ export function TeacherExamFormPage() {
                     className="w-4 h-4 accent-blue-700"
                   />
                   <span>Hiển thị bảng xếp hạng cho học sinh</span>
+                </label>
+                <label className="flex items-center gap-2.5 text-sm cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={aiTutorEnabled}
+                    onChange={(e) => setAiTutorEnabled(e.target.checked)}
+                    className="w-4 h-4 accent-blue-700"
+                  />
+                  <span>Cho phép học sinh hỏi AI Gia sư giải thích thêm</span>
+                </label>
+                <label className="flex items-center gap-2.5 text-sm cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={gamificationEnabled}
+                    onChange={(e) => setGamificationEnabled(e.target.checked)}
+                    className="w-4 h-4 accent-blue-700"
+                  />
+                  <span>Bật XP &amp; chuỗi ngày học khi làm ở chế độ Luyện tập</span>
                 </label>
               </div>
 

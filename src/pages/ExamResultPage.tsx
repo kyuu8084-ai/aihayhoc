@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { CheckCircle2, GraduationCap, Lock, Moon, RotateCcw, Sun, XCircle } from 'lucide-react';
+import { CheckCircle2, GraduationCap, Lock, Moon, RotateCcw, Sparkles, Sun, XCircle } from 'lucide-react';
+import { AiTutorDrawer } from '../components/AiTutorDrawer';
 import { AppShell } from '../components/AppShell';
 import { HotspotQuestionControl, MatchingQuestionControl } from '../components/InteractiveQuestionTypes';
 import { MathText } from '../components/MathText';
@@ -70,6 +71,7 @@ interface ResultPayload {
     showResultMode: string;
     closeAt: string | null;
     maxAttempts: number;
+    aiTutorEnabled?: boolean;
   };
   student: { id: number; name: string; email: string } | null;
   isGuestSubmission?: boolean;
@@ -97,6 +99,7 @@ export function ExamResultPage() {
   const [data, setData] = useState<ResultPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [tutorTarget, setTutorTarget] = useState<{ id: number; content: string } | null>(null);
 
   useEffect(() => {
     if (!id) return;
@@ -469,10 +472,34 @@ export function ExamResultPage() {
                     <MathText text={q.explanation} />
                   </div>
                 )}
+
+                {data.exam.aiTutorEnabled !== false && (
+                  <div className="pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setTutorTarget({ id: q.id, content: q.content })}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50/70 dark:bg-blue-950/30 text-blue-800 dark:text-blue-200 hover:bg-blue-100 dark:hover:bg-blue-900/40 text-xs font-semibold transition-colors"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Hỏi AI giải thích thêm</span>
+                    </button>
+                  </div>
+                )}
               </article>
             ))}
           </div>
         </section>
+      )}
+
+      {tutorTarget && (
+        <AiTutorDrawer
+          open={Boolean(tutorTarget)}
+          onClose={() => setTutorTarget(null)}
+          examId={data.exam.id}
+          questionId={tutorTarget.id}
+          questionContent={tutorTarget.content}
+          contextMode="RESULT"
+        />
       )}
     </div>
   );

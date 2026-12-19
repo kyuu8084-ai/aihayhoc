@@ -31,6 +31,10 @@ import { TeacherLibraryPage } from './pages/TeacherLibraryPage';
 import { TeacherCoursesPage } from './pages/TeacherCoursesPage';
 import { AdminPage } from './pages/AdminPage';
 import { OrganizationAdminPage } from './pages/OrganizationAdminPage';
+import { StudentProgressMapPage } from './pages/StudentProgressMapPage';
+import { TeacherClassSkillOverviewPage } from './pages/TeacherClassSkillOverviewPage';
+import { TeacherItemAnalysisPage } from './pages/TeacherItemAnalysisPage';
+import { PrivacyPolicyPage } from './pages/PrivacyPolicyPage';
 
 function ProtectedRoute({
   allowedRoles,
@@ -81,6 +85,7 @@ export default function App() {
       <Route path="/" element={<LandingPage />} />
       <Route path="/login" element={<AuthPage mode="login" />} />
       <Route path="/register" element={<AuthPage mode="register" />} />
+      <Route path="/privacy" element={<PrivacyPolicyPage />} />
 
       {/* Student & Shared Authenticated Routes */}
       <Route
@@ -149,6 +154,22 @@ export default function App() {
         element={
           <ProtectedRoute>
             <ProfilePage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/student/progress-map"
+        element={
+          <ProtectedRoute>
+            <StudentProgressMapPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/student/adaptive/:sessionId"
+        element={
+          <ProtectedRoute>
+            <StudentProgressMapPage />
           </ProtectedRoute>
         }
       />
@@ -233,6 +254,22 @@ export default function App() {
         element={
           <ProtectedRoute allowedRoles={['TEACHER', 'ADMIN']}>
             <TeacherClassesPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/teacher/classes/:id/skill-overview"
+        element={
+          <ProtectedRoute allowedRoles={['TEACHER', 'ADMIN']}>
+            <TeacherClassSkillOverviewPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/teacher/item-analysis"
+        element={
+          <ProtectedRoute allowedRoles={['TEACHER', 'ADMIN']}>
+            <TeacherItemAnalysisPage />
           </ProtectedRoute>
         }
       />

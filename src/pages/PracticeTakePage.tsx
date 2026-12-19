@@ -11,9 +11,12 @@ import {
   Lightbulb,
   Moon,
   RotateCcw,
+  Sparkles,
   Sun,
   XCircle,
 } from 'lucide-react';
+import { AccessibilityToolbar } from '../components/AccessibilityToolbar';
+import { AiTutorDrawer } from '../components/AiTutorDrawer';
 import { HotspotQuestionControl, MatchingQuestionControl } from '../components/InteractiveQuestionTypes';
 import { MathText } from '../components/MathText';
 import { ResilientImage } from '../components/ResilientImage';
@@ -114,6 +117,8 @@ interface PracticeSessionResponse {
     examMode: string;
     practiceConfig: PracticeConfig;
     totalQuestions: number;
+    aiTutorEnabled?: boolean;
+    gamificationEnabled?: boolean;
   };
   summary: PracticeRoundSummary;
   items: PracticeItem[];
@@ -168,6 +173,8 @@ export function PracticeTakePage() {
   const [loading, setLoading] = useState(true);
   const [creatingNextRound, setCreatingNextRound] = useState(false);
   const [error, setError] = useState('');
+  const [tutorOpen, setTutorOpen] = useState(false);
+  const [gamificationNotice, setGamificationNotice] = useState<string | null>(null);
 
   const questionStartRef = useRef<number>(Date.now());
 
@@ -346,6 +353,23 @@ export function PracticeTakePage() {
       if (payload.isCorrect) {
         setFeedbackState('correct');
         setShakeKey(null);
+        if (payload.gamification) {
+          const g = payload.gamification as {
+            xpAwarded?: number;
+            currentStreak?: number;
+            newBadges?: { name: string }[];
+          };
+          const parts: string[] = [];
+          if (g.xpAwarded) parts.push(`+${g.xpAwarded} XP`);
+          if (g.currentStreak) parts.push(`Chuỗi ${g.currentStreak} ngày`);
+          if (Array.isArray(g.newBadges) && g.newBadges.length > 0) {
+            parts.push(`Huy hiệu mới: ${g.newBadges.map((b) => b.name).join(', ')}`);
+          }
+          if (parts.length > 0) {
+            setGamificationNotice(parts.join(' · '));
+            setTimeout(() => setGamificationNotice(null), 5000);
+          }
+        }
         setData((prev) => {
           if (!prev) return prev;
           const nextItems = prev.items.map((it) => {
@@ -614,6 +638,24 @@ export function PracticeTakePage() {
         {error && (
           <div role="alert" className="mb-4 p-3.5 rounded-xl bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 text-sm text-red-700 dark:text-red-300">
             {error}
+          </div>
+        )}
+        {gamificationNotice && (
+          <div
+            role="status"
+            className="mb-4 px-4 py-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 text-xs sm:text-sm font-semibold text-amber-900 dark:text-amber-200 flex items-center gap-2"
+          >
+            <Award className="w-4 h-4 text-amber-600 shrink-0" aria-hidden="true" />
+            <span>{gamificationNotice}</span>
+          </div>
+        )}
+        {viewMode === 'QUESTION' && currentItem && (
+          <div className="mb-4">
+            <AccessibilityToolbar
+              readAloudText={`${currentItem.question.content} ${currentItem.question.options
+                .map((o, idx) => `${String.fromCharCode(65 + idx)}: ${o.content}`)
+                .join('. ')}`}
+            />
           </div>
         )}
 
@@ -1097,6 +1139,19 @@ export function PracticeTakePage() {
               </>
             )}
 
+            {exam.aiTutorEnabled !== false && (currentItem.isCorrectFinal || currentItem.wrongAttempts > 0) && (
+              <div className="flex justify-start">
+                <button
+                  type="button"
+                  onClick={() => setTutorOpen(true)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50/70 dark:bg-blue-950/30 text-blue-800 dark:text-blue-200 hover:bg-blue-100 dark:hover:bg-blue-900/40 text-xs font-semibold transition-colors"
+                >
+                  <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Hỏi AI giải thích thêm</span>
+                </button>
+              </div>
+            )}
+
             <div className="flex items-center justify-between gap-3 pt-4 border-t border-slate-200 dark:border-slate-800">
               <button
                 type="button"
@@ -1136,6 +1191,17 @@ export function PracticeTakePage() {
           </section>
         ) : null}
       </main>
+
+      {currentItem && (
+        <AiTutorDrawer
+          open={tutorOpen}
+          onClose={() => setTutorOpen(false)}
+          examId={exam.id}
+          questionId={currentItem.questionId}
+          questionContent={currentItem.question.content}
+          contextMode="PRACTICE"
+        />
+      )}
     </div>
   );
 }
