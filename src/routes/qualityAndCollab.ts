@@ -54,20 +54,12 @@ router.post('/tutor/ask', optionalAuth, async (req: AuthRequest, res) => {
 
     if (contextMode !== 'ADAPTIVE' && examId) {
       const [exam] = await db
-        .select({ id: exams.id, aiTutorEnabled: exams.aiTutorEnabled, examMode: exams.examMode })
+        .select({ id: exams.id })
         .from(exams)
         .where(eq(exams.id, examId))
         .limit(1);
       if (!exam) {
         res.status(404).json({ error: 'Không tìm thấy đề thi.' });
-        return;
-      }
-      if (!exam.aiTutorEnabled && exam.examMode === 'EXAM') {
-        res.status(403).json({ error: 'Giáo viên đã tắt Gia sư AI cho đề thi này.' });
-        return;
-      }
-      if (!exam.aiTutorEnabled && contextMode === 'RESULT') {
-        res.status(403).json({ error: 'Tính năng Gia sư AI chưa được bật cho đề thi này.' });
         return;
       }
     }

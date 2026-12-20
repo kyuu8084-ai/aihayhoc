@@ -307,6 +307,16 @@ export function TeacherQuestionsPage() {
                 <div className="text-sm sm:text-base font-medium leading-relaxed">
                   <MathText text={q.content} />
                 </div>
+                {q.imageUrl && (
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 p-2 inline-block max-w-full">
+                    <img
+                      src={q.imageUrl}
+                      alt={`Hình minh họa câu hỏi #${q.id}`}
+                      loading="lazy"
+                      className="max-h-64 w-auto max-w-full object-contain rounded"
+                    />
+                  </div>
+                )}
 
                 {q.type === 'TRUE_FALSE_GROUP' && q.statements && q.statements.length > 0 ? (
                   <div className="space-y-1.5 text-xs sm:text-sm">

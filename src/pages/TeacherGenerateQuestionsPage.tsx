@@ -17,6 +17,8 @@ import {
   CheckCircle2,
   FileText,
   History,
+  Image as ImageIcon,
+  Layers,
   Loader2,
   Pencil,
   RefreshCw,
@@ -30,6 +32,7 @@ import { AppShell } from '../components/AppShell';
 import { formatDateTimeVi, formatDifficulty, formatQuestionType } from '../components/Labels';
 import { MathText } from '../components/MathText';
 import { useAuthStore } from '../stores/authStore';
+import { stripImageMarkers } from '../utils/aiQuestionUtils';
 
 interface SubjectItem {
   id: number;
@@ -68,12 +71,15 @@ interface GeneratedQuestionItem {
   id: number;
   batchId: number;
   content: string;
+  imageUrl?: string | null;
   type: AiGeneratedItemType;
   difficulty: 'EASY' | 'MEDIUM' | 'HARD';
   options: GeneratedOption[];
   statements?: GeneratedStatement[] | null;
   numericConfig?: GeneratedNumericConfig | null;
   explanation: string | null;
+  groupTitle?: string | null;
+  groupContext?: string | null;
   sourceExcerpt: string | null;
   chunkText: string | null;
   reviewStatus: 'PENDING' | 'APPROVED' | 'REJECTED' | 'EDITED';
@@ -92,6 +98,7 @@ interface BatchDetail {
     completedChunkIndices?: number[];
     failedChunkIndices?: number[];
     totalChunks?: number;
+    extractedImages?: { id: string; url: string; label: string }[];
   };
   progressStage: 'EXTRACTING' | 'ANALYZING' | 'GENERATING' | 'DONE' | 'FAILED';
   progressMessage: string | null;
@@ -154,8 +161,8 @@ function getProgressStageLabel(stage: string): string {
 }
 
 function renderHighlightedSource(fullContext: string, excerpt: string | null) {
-  const cleanContext = fullContext.trim();
-  const cleanExcerpt = (excerpt ?? '').trim();
+  const cleanContext = stripImageMarkers(fullContext);
+  const cleanExcerpt = stripImageMarkers(excerpt ?? '');
   if (!cleanContext) return <p className="text-slate-500">Không có nội dung gốc.</p>;
   if (!cleanExcerpt) return <p className="whitespace-pre-wrap">{cleanContext}</p>;
 
@@ -233,6 +240,9 @@ export function TeacherGenerateQuestionsPage() {
     statements: GeneratedStatement[];
     numericConfig: GeneratedNumericConfig;
     explanation: string;
+    groupTitle: string;
+    groupContext: string;
+    imageUrl: string;
   } | null>(null);
   const [savingEditId, setSavingEditId] = useState<number | null>(null);
   const [regeneratingId, setRegeneratingId] = useState<number | null>(null);
@@ -518,6 +528,9 @@ export function TeacherGenerateQuestionsPage() {
         unit: null,
       },
       explanation: q.explanation ?? '',
+      groupTitle: q.groupTitle ?? '',
+      groupContext: q.groupContext ?? '',
+      imageUrl: q.imageUrl ?? '',
     });
   };
 
@@ -552,6 +565,9 @@ export function TeacherGenerateQuestionsPage() {
           numericConfig:
             editDraft.type === 'SHORT_ANSWER_NUMBER' ? editDraft.numericConfig : null,
           explanation: editDraft.explanation.trim() || null,
+          groupTitle: editDraft.groupTitle.trim() || null,
+          groupContext: editDraft.groupContext.trim() || null,
+          imageUrl: editDraft.imageUrl.trim() || null,
           reviewStatus: 'EDITED',
         }),
       });
@@ -651,6 +667,16 @@ export function TeacherGenerateQuestionsPage() {
     () => unsavedQuestions.filter((q) => selectedIds.has(q.id)).map((q) => q.id),
     [unsavedQuestions, selectedIds],
   );
+
+  const detectedGroupCount = useMemo(() => {
+    const keys = new Set<string>();
+    for (const q of questions) {
+      const t = (q.groupTitle ?? '').trim().toLowerCase();
+      const c = (q.groupContext ?? '').trim().toLowerCase();
+      if (t || c) keys.add(`${t}::${c}`);
+    }
+    return keys.size;
+  }, [questions]);
 
   const handleSaveSelectedToBank = async () => {
     if (!batchDetail || savableSelectedIds.length === 0) return;
@@ -1121,6 +1147,9 @@ export function TeacherGenerateQuestionsPage() {
                         {batchDetail.targetCount > 0
                           ? `Mục tiêu: ${batchDetail.targetCount} câu`
                           : 'Chế độ: Hết theo nội dung file'}
+                        {(batchDetail.config?.extractedImages?.length ?? 0) > 0
+                          ? ` · ${batchDetail.config?.extractedImages?.length} hình ảnh trích xuất`
+                          : ''}
                       </p>
                     </div>
                     <span className="text-xs font-mono font-semibold text-slate-700 dark:text-slate-200">
@@ -1250,6 +1279,15 @@ export function TeacherGenerateQuestionsPage() {
                         >
                           Bỏ chọn tất cả
                         </button>
+                        {detectedGroupCount > 0 && (
+                          <>
+                            <span className="text-slate-300 dark:text-slate-700">·</span>
+                            <span className="inline-flex items-center gap-1 font-medium text-indigo-700 dark:text-indigo-300">
+                              <Layers className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                              <span>{detectedGroupCount} nhóm/bài đã nhận diện</span>
+                            </span>
+                          </>
+                        )}
                       </div>
 
                       <button
@@ -1276,12 +1314,39 @@ export function TeacherGenerateQuestionsPage() {
                     const isEditing = editingId === q.id && editDraft !== null;
                     const isRegenerating = regeneratingId === q.id;
                     const isSelected = selectedIds.has(q.id);
+                    const qGroupTitle = (q.groupTitle ?? '').trim();
+                    const qGroupContext = (q.groupContext ?? '').trim();
+                    const hasGroup = Boolean(qGroupTitle || qGroupContext);
+                    const groupKey = hasGroup
+                      ? `${qGroupTitle.toLowerCase()}::${qGroupContext.toLowerCase()}`
+                      : '';
+                    const prevQ = idx > 0 ? questions[idx - 1] : null;
+                    const prevGroupKey =
+                      prevQ && ((prevQ.groupTitle ?? '').trim() || (prevQ.groupContext ?? '').trim())
+                        ? `${(prevQ.groupTitle ?? '').trim().toLowerCase()}::${(prevQ.groupContext ?? '').trim().toLowerCase()}`
+                        : '';
+                    const showGroupBanner = hasGroup && groupKey !== prevGroupKey;
 
                     return (
-                      <article
-                        key={q.id}
-                        className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3.5"
-                      >
+                      <div key={q.id} className="space-y-2">
+                        {showGroupBanner && (
+                          <div className="px-4 py-3 rounded-xl bg-indigo-50/75 dark:bg-indigo-950/35 border border-indigo-200 dark:border-indigo-900 space-y-1">
+                            <div className="flex items-center gap-2 text-xs sm:text-sm font-bold text-indigo-800 dark:text-indigo-200">
+                              <Layers className="w-4 h-4 shrink-0" aria-hidden="true" />
+                              <span>{qGroupTitle || 'Nhóm câu hỏi chung ngữ liệu'}</span>
+                            </div>
+                            {qGroupContext && (
+                              <div className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed max-h-36 overflow-y-auto whitespace-pre-wrap">
+                                <MathText text={qGroupContext} />
+                              </div>
+                            )}
+                          </div>
+                        )}
+                        <article
+                          className={`p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3.5 ${
+                            hasGroup ? 'ml-2 sm:ml-3 border-l-4 border-l-indigo-500' : ''
+                          }`}
+                        >
                         {/* Header row */}
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex flex-wrap items-center gap-2.5 text-xs">
@@ -1306,6 +1371,14 @@ export function TeacherGenerateQuestionsPage() {
                             <span className="text-slate-600 dark:text-slate-300">
                               {formatDifficulty(q.difficulty)}
                             </span>
+                            {hasGroup && (
+                              <>
+                                <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">·</span>
+                                <span className="text-indigo-700 dark:text-indigo-300 font-medium truncate max-w-[200px]" title={qGroupTitle || 'Nhóm chung ngữ liệu'}>
+                                  {qGroupTitle || 'Chung ngữ liệu'}
+                                </span>
+                              </>
+                            )}
                             <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">·</span>
                             <span className={`font-semibold ${st.cls}`}>{st.label}</span>
                           </div>
@@ -1626,6 +1699,105 @@ export function TeacherGenerateQuestionsPage() {
                               />
                             </div>
 
+                            <div className="p-3 rounded-lg bg-indigo-50/50 dark:bg-indigo-950/25 border border-indigo-200/80 dark:border-indigo-900/70 space-y-2">
+                              <label className="font-semibold text-xs text-indigo-800 dark:text-indigo-200 flex items-center gap-1.5">
+                                <Layers className="w-3.5 h-3.5" aria-hidden="true" />
+                                <span>Nhóm / Bài / Phần của câu hỏi (để trống nếu không thuộc nhóm)</span>
+                              </label>
+                              <input
+                                type="text"
+                                value={editDraft.groupTitle}
+                                onChange={(e) =>
+                                  setEditDraft((prev) => (prev ? { ...prev, groupTitle: e.target.value } : prev))
+                                }
+                                placeholder="VD: BÀI 1: ĐỐI TƯỢNG, NHIỆM VỤ, PHƯƠNG PHÁP NGHIÊN CỨU MÔN HỌC"
+                                className="w-full px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
+                              />
+                              <textarea
+                                rows={2}
+                                value={editDraft.groupContext}
+                                onChange={(e) =>
+                                  setEditDraft((prev) => (prev ? { ...prev, groupContext: e.target.value } : prev))
+                                }
+                                placeholder="Đoạn văn / ngữ liệu chung (nếu là nhóm câu hỏi đọc hiểu)..."
+                                className="w-full px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
+                              />
+                            </div>
+
+                            <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 space-y-2">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <label className="font-semibold text-xs text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+                                  <ImageIcon className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400" aria-hidden="true" />
+                                  <span>Hình ảnh minh họa câu hỏi</span>
+                                </label>
+                                {editDraft.imageUrl && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setEditDraft((prev) => (prev ? { ...prev, imageUrl: '' } : prev))
+                                    }
+                                    className="text-[11px] font-medium text-red-600 dark:text-red-400 hover:underline"
+                                  >
+                                    Gỡ ảnh
+                                  </button>
+                                )}
+                              </div>
+                              {editDraft.imageUrl && (
+                                <img
+                                  src={editDraft.imageUrl}
+                                  alt="Xem trước hình ảnh câu hỏi"
+                                  className="max-h-48 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 object-contain p-1"
+                                />
+                              )}
+                              <input
+                                type="text"
+                                value={editDraft.imageUrl}
+                                onChange={(e) =>
+                                  setEditDraft((prev) => (prev ? { ...prev, imageUrl: e.target.value } : prev))
+                                }
+                                placeholder="Chọn ảnh trích xuất bên dưới hoặc dán đường dẫn /uploads/..."
+                                className="w-full px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
+                              />
+                              {(batchDetail?.config?.extractedImages?.length ?? 0) > 0 && (
+                                <div className="space-y-1">
+                                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                                    Chọn nhanh từ ảnh đã trích xuất trong tệp:
+                                  </p>
+                                  <div className="flex flex-wrap gap-2 max-h-28 overflow-y-auto">
+                                    {batchDetail!.config!.extractedImages!.map((img) => {
+                                      const active = editDraft.imageUrl === img.url;
+                                      return (
+                                        <button
+                                          key={img.id}
+                                          type="button"
+                                          onClick={() =>
+                                            setEditDraft((prev) =>
+                                              prev ? { ...prev, imageUrl: active ? '' : img.url } : prev,
+                                            )
+                                          }
+                                          className={`flex flex-col items-center gap-0.5 p-1 rounded-lg border text-[10px] transition-colors ${
+                                            active
+                                              ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/40'
+                                              : 'border-slate-200 dark:border-slate-700 hover:border-blue-400'
+                                          }`}
+                                          title={img.label}
+                                        >
+                                          <img
+                                            src={img.url}
+                                            alt={img.label}
+                                            className="w-12 h-10 object-contain rounded bg-white"
+                                          />
+                                          <span className="font-mono text-slate-600 dark:text-slate-300">
+                                            {img.label}
+                                          </span>
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+
                             <div className="flex items-center gap-2">
                               <button
                                 type="button"
@@ -1643,6 +1815,16 @@ export function TeacherGenerateQuestionsPage() {
                             <div className="text-sm sm:text-base font-medium leading-relaxed text-slate-900 dark:text-slate-100">
                               <MathText text={q.content} />
                             </div>
+                            {q.imageUrl && (
+                              <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 p-2 inline-block max-w-full">
+                                <img
+                                  src={q.imageUrl}
+                                  alt={`Hình minh họa câu ${idx + 1}`}
+                                  loading="lazy"
+                                  className="max-h-72 w-auto max-w-full object-contain rounded"
+                                />
+                              </div>
+                            )}
 
                             {q.type === 'TRUE_FALSE_GROUP' && q.statements && q.statements.length > 0 ? (
                               <div className="space-y-1.5 text-xs sm:text-sm">
@@ -1731,7 +1913,8 @@ export function TeacherGenerateQuestionsPage() {
                             </div>
                           </>
                         )}
-                      </article>
+                        </article>
+                      </div>
                     );
                   })}
                 </div>
@@ -1770,13 +1953,23 @@ export function TeacherGenerateQuestionsPage() {
             </div>
 
             <div className="p-5 overflow-y-auto space-y-4 text-sm">
+              {sourceModalQuestion.imageUrl && (
+                <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 p-2 inline-block max-w-full">
+                  <img
+                    src={sourceModalQuestion.imageUrl}
+                    alt="Hình ảnh đính kèm câu hỏi"
+                    className="max-h-56 w-auto max-w-full object-contain rounded"
+                  />
+                </div>
+              )}
+
               {sourceModalQuestion.sourceExcerpt && (
                 <div className="p-3.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 space-y-1">
                   <p className="text-xs font-bold text-amber-900 dark:text-amber-300">
                     Trích đoạn nguồn trực tiếp:
                   </p>
                   <p className="text-xs sm:text-sm text-amber-950 dark:text-amber-100 leading-relaxed">
-                    “{sourceModalQuestion.sourceExcerpt}”
+                    “{stripImageMarkers(sourceModalQuestion.sourceExcerpt)}”
                   </p>
                 </div>
               )}

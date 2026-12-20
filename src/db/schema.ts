@@ -251,7 +251,7 @@ export const exams = pgTable('exams', {
   maxAttempts: integer('max_attempts').notNull().default(1),
   examMode: text('exam_mode').notNull().default('EXAM'), // 'EXAM' | 'PRACTICE' | 'BOTH'
   practiceConfig: jsonb('practice_config').$type<PracticeConfig | null>(),
-  aiTutorEnabled: boolean('ai_tutor_enabled').notNull().default(false),
+  aiTutorEnabled: boolean('ai_tutor_enabled').notNull().default(true),
   gamificationEnabled: boolean('gamification_enabled').notNull().default(true),
   leaderboardPublic: boolean('leaderboard_public').notNull().default(true),
   version: integer('version').notNull().default(1),
@@ -505,6 +505,7 @@ export interface GeneratedBatchConfig {
   failedChunkIndices?: number[];
   totalChunks?: number;
   usedOcr?: boolean;
+  extractedImages?: { id: string; url: string; label: string }[];
 }
 
 export interface GeneratedQuestionOption {
@@ -554,6 +555,7 @@ export const generatedQuestions = pgTable('generated_questions', {
     .references(() => generatedBatches.id, { onDelete: 'cascade' })
     .notNull(),
   content: text('content').notNull(),
+  imageUrl: text('image_url'),
   type: text('type').notNull().default('SINGLE_CHOICE'), // 'SINGLE_CHOICE' | 'MULTI_CHOICE' | 'TRUE_FALSE' | 'TRUE_FALSE_GROUP' | 'SHORT_ANSWER_NUMBER'
   difficulty: text('difficulty').notNull().default('MEDIUM'), // 'EASY' | 'MEDIUM' | 'HARD'
   options: jsonb('options').$type<GeneratedQuestionOption[]>().notNull().default([]),

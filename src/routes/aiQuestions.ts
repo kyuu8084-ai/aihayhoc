@@ -29,20 +29,89 @@ import {
 import { requireAuth, requireRole, type AuthRequest } from '../middleware/auth.ts';
 import {
   buildChunkGenerationPlan,
-  chunkDocumentText,
+  chunkDocumentWithSections,
   deduplicateGeneratedQuestions,
   parsePageRange,
   type AiDifficultyRequest,
   type AiQuestionTypeRequest,
+  type ChunkGenerationStep,
+  type QuestionDedupEntry,
 } from '../utils/aiQuestionUtils.ts';
 
 const router = Router();
 const DOCS_DIR = path.resolve(process.cwd(), 'uploads', 'docs');
+const QUESTION_IMAGES_DIR = path.resolve(process.cwd(), 'uploads', 'question-images');
 const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10MB
+const MAX_EXTRACTED_IMAGES_PER_DOC = 80;
+const MAX_SINGLE_EXTRACTED_IMAGE_BYTES = 3 * 1024 * 1024; // 3MB
+const MIN_SINGLE_EXTRACTED_IMAGE_BYTES = 600;
 const DAILY_BATCH_LIMIT = 25;
 
 if (!fs.existsSync(DOCS_DIR)) {
   fs.mkdirSync(DOCS_DIR, { recursive: true });
+}
+if (!fs.existsSync(QUESTION_IMAGES_DIR)) {
+  fs.mkdirSync(QUESTION_IMAGES_DIR, { recursive: true });
+}
+
+interface ExtractedDocImage {
+  id: string;
+  url: string;
+  label: string;
+}
+
+function detectImageExtension(buffer: Buffer, mimeHint?: string): 'png' | 'jpg' | 'webp' | 'gif' | null {
+  if (buffer.length >= 8 && buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) {
+    return 'png';
+  }
+  if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return 'jpg';
+  }
+  if (
+    buffer.length >= 12 &&
+    buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'webp';
+  }
+  if (
+    buffer.length >= 6 &&
+    (buffer.subarray(0, 6).toString('ascii') === 'GIF87a' ||
+      buffer.subarray(0, 6).toString('ascii') === 'GIF89a')
+  ) {
+    return 'gif';
+  }
+  const lower = (mimeHint ?? '').toLowerCase();
+  if (lower.includes('png')) return 'png';
+  if (lower.includes('jpeg') || lower.includes('jpg')) return 'jpg';
+  if (lower.includes('webp')) return 'webp';
+  if (lower.includes('gif')) return 'gif';
+  return null;
+}
+
+function saveExtractedImageBuffer(
+  rawBytes: Buffer | Uint8Array,
+  mimeHint: string | undefined,
+  seq: number,
+): ExtractedDocImage | null {
+  const buffer = Buffer.isBuffer(rawBytes) ? rawBytes : Buffer.from(rawBytes);
+  if (buffer.length < MIN_SINGLE_EXTRACTED_IMAGE_BYTES || buffer.length > MAX_SINGLE_EXTRACTED_IMAGE_BYTES) {
+    return null;
+  }
+  const ext = detectImageExtension(buffer, mimeHint);
+  if (!ext) return null;
+
+  const fileName = `${crypto.randomUUID()}.${ext}`;
+  const resolved = path.resolve(QUESTION_IMAGES_DIR, fileName);
+  if (!resolved.startsWith(QUESTION_IMAGES_DIR + path.sep)) {
+    return null;
+  }
+  fs.writeFileSync(resolved, buffer);
+  return {
+    id: `IMG_${seq}`,
+    url: `/uploads/question-images/${fileName}`,
+    label: `Hình ${seq}`,
+  };
 }
 
 const upload = multer({
@@ -82,6 +151,7 @@ function decodeBasicHtmlEntities(str: string): string {
 
 function htmlToStructuredText(html: string): string {
   const withHeadings = html
+    .replace(/<img[^>]*src="__IMG_MARKER_(IMG_\d+)__"[^>]*\/?>/gi, '\n\n[[IMAGE:$1]]\n\n')
     .replace(/<h1[^>]*>([\s\S]*?)<\/h1>/gi, '\n\n# $1\n\n')
     .replace(/<h2[^>]*>([\s\S]*?)<\/h2>/gi, '\n\n## $1\n\n')
     .replace(/<h3[^>]*>([\s\S]*?)<\/h3>/gi, '\n\n### $1\n\n')
@@ -120,59 +190,139 @@ function getValidatedExtension(fileName: string): 'docx' | 'pdf' | null {
 async function extractTextFromDocumentBuffer(
   buffer: Buffer,
   ext: 'docx' | 'pdf',
-  opts?: { scopeMode?: 'FULL' | 'EXCERPT' | 'PAGES'; pageRange?: string; customExcerpt?: string },
-): Promise<{ text: string; totalPages: number; usedOcr: boolean }> {
+  opts?: {
+    scopeMode?: 'FULL' | 'EXCERPT' | 'PAGES';
+    pageRange?: string;
+    customExcerpt?: string;
+    extractImages?: boolean;
+  },
+): Promise<{ text: string; totalPages: number; usedOcr: boolean; extractedImages: ExtractedDocImage[] }> {
+  const shouldExtractImages = opts?.extractImages !== false;
   if (opts?.scopeMode === 'EXCERPT' && opts.customExcerpt?.trim()) {
     const excerpt = opts.customExcerpt.trim();
     if (excerpt.replace(/\s+/g, '').length < 40) {
       throw new Error('Đoạn văn bản được chọn quá ngắn (cần ít nhất 40 ký tự) để tạo câu hỏi.');
     }
-    return { text: excerpt, totalPages: 1, usedOcr: false };
+    return { text: excerpt, totalPages: 1, usedOcr: false, extractedImages: [] };
   }
 
   if (ext === 'docx') {
-    const htmlResult = await mammoth.convertToHtml({ buffer });
+    const extractedImages: ExtractedDocImage[] = [];
+    let imgSeq = 0;
+    const htmlResult = await mammoth.convertToHtml(
+      { buffer },
+      shouldExtractImages
+        ? {
+            convertImage: mammoth.images.imgElement(async (image) => {
+              if (extractedImages.length >= MAX_EXTRACTED_IMAGES_PER_DOC) {
+                return { src: '' };
+              }
+              try {
+                const imgBuffer = await image.read();
+                const saved = saveExtractedImageBuffer(imgBuffer, image.contentType, imgSeq + 1);
+                if (!saved) {
+                  return { src: '' };
+                }
+                imgSeq += 1;
+                extractedImages.push(saved);
+                return { src: `__IMG_MARKER_${saved.id}__` };
+              } catch {
+                return { src: '' };
+              }
+            }),
+          }
+        : {
+            convertImage: mammoth.images.imgElement(async () => ({ src: '' })),
+          },
+    );
     const structured = htmlToStructuredText(htmlResult.value || '');
     if (structured.replace(/\s+/g, '').length >= 40) {
-      return { text: structured, totalPages: 1, usedOcr: false };
+      return { text: structured, totalPages: 1, usedOcr: false, extractedImages };
     }
     const rawResult = await mammoth.extractRawText({ buffer });
     const rawText = (rawResult.value || '').trim();
     if (rawText.replace(/\s+/g, '').length < 40) {
       throw new Error('Tệp Word (.docx) không chứa đủ nội dung văn bản hợp lệ.');
     }
-    return { text: rawText, totalPages: 1, usedOcr: false };
+    return { text: rawText, totalPages: 1, usedOcr: false, extractedImages };
   }
 
-  // PDF extraction via pdf-parse v2
+  // PDF extraction via pdf-parse v2 (+ embedded images per page)
   let parser: PDFParse | null = null;
   try {
     parser = new PDFParse({ data: buffer });
     const textResult = await parser.getText();
     const totalPages = textResult.total || textResult.pages?.length || 1;
 
-    if (opts?.scopeMode === 'PAGES' && opts.pageRange?.trim()) {
-      const selectedPages = parsePageRange(opts.pageRange, totalPages);
-      if (selectedPages.length === 0) {
-        throw new Error(
-          `Phạm vi trang "${opts.pageRange}" không hợp lệ (tài liệu PDF có ${totalPages} trang).`,
-        );
-      }
-      const pageMap = new Map(textResult.pages.map((p) => [p.num, p.text]));
-      const rangedText = selectedPages
-        .map((num) => pageMap.get(num) ?? '')
-        .filter(Boolean)
-        .join('\n\n')
-        .trim();
+    const extractedImages: ExtractedDocImage[] = [];
+    const pageMarkersMap = new Map<number, string[]>();
+    const selectedPageSet =
+      opts?.scopeMode === 'PAGES' && opts.pageRange?.trim()
+        ? new Set(parsePageRange(opts.pageRange, totalPages))
+        : null;
 
-      if (rangedText.replace(/\s+/g, '').length >= 40) {
-        return { text: rangedText, totalPages, usedOcr: false };
+    if (selectedPageSet && selectedPageSet.size === 0) {
+      throw new Error(
+        `Phạm vi trang "${opts?.pageRange}" không hợp lệ (tài liệu PDF có ${totalPages} trang).`,
+      );
+    }
+
+    // Best-effort embedded image extraction (never breaks text parsing if a PDF uses exotic encodings)
+    if (shouldExtractImages) {
+      try {
+        const imgResult = await parser.getImage({
+          imageThreshold: 60,
+          imageDataUrl: false,
+          imageBuffer: true,
+        });
+        let imgSeq = 0;
+        for (const pageImgs of imgResult.pages ?? []) {
+          if (selectedPageSet && !selectedPageSet.has(pageImgs.pageNumber)) continue;
+          const pageIds: string[] = [];
+          for (const img of pageImgs.images ?? []) {
+            if (extractedImages.length >= MAX_EXTRACTED_IMAGES_PER_DOC) break;
+            if (!img.data || img.width < 60 || img.height < 60) continue;
+            const saved = saveExtractedImageBuffer(img.data, undefined, imgSeq + 1);
+            if (!saved) continue;
+            imgSeq += 1;
+            extractedImages.push(saved);
+            pageIds.push(saved.id);
+          }
+          if (pageIds.length > 0) {
+            pageMarkersMap.set(pageImgs.pageNumber, pageIds);
+          }
+        }
+      } catch (imgErr) {
+        console.warn(
+          'PDF embedded image extraction skipped due to warning:',
+          imgErr instanceof Error ? imgErr.message : String(imgErr),
+        );
       }
     }
 
-    const fullText = (textResult.text || '').trim();
+    const pagesToAssemble = (textResult.pages ?? []).filter(
+      (p) => !selectedPageSet || selectedPageSet.has(p.num),
+    );
+    const assembledText = pagesToAssemble
+      .map((p) => {
+        const markerIds = pageMarkersMap.get(p.num);
+        const markerSuffix =
+          markerIds && markerIds.length > 0
+            ? `\n\n[Hình đính kèm trang ${p.num}: ${markerIds.map((id) => `[[IMAGE:${id}]]`).join(' ')}]`
+            : '';
+        return `${(p.text ?? '').trim()}${markerSuffix}`.trim();
+      })
+      .filter(Boolean)
+      .join('\n\n')
+      .trim();
+
+    if (selectedPageSet && assembledText.replace(/\s+/g, '').length >= 40) {
+      return { text: assembledText, totalPages, usedOcr: false, extractedImages };
+    }
+
+    const fullText = assembledText || (textResult.text || '').trim();
     if (fullText.replace(/\s+/g, '').length >= 60) {
-      return { text: fullText, totalPages, usedOcr: false };
+      return { text: fullText, totalPages, usedOcr: false, extractedImages };
     }
 
     // Scanned PDF fallback (no text layer -> Gemini document OCR)
@@ -180,7 +330,7 @@ async function extractTextFromDocumentBuffer(
     if (ocrText.replace(/\s+/g, '').length < 40) {
       throw new Error('Không thể trích xuất văn bản từ tệp PDF này (tệp trống hoặc ảnh quá mờ).');
     }
-    return { text: ocrText, totalPages, usedOcr: true };
+    return { text: ocrText, totalPages, usedOcr: true, extractedImages };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     if (msg.toLowerCase().includes('password')) {
@@ -289,10 +439,10 @@ async function persistBatchProgress(params: {
 
 async function runChunkPlanForBatch(params: {
   batchId: number;
-  plan: { chunkText: string; count: number | 'ALL' }[];
+  plan: ChunkGenerationStep[];
   targetIndices: number[];
   priorCompleted: Set<number>;
-  existingContents: string[];
+  existingEntries: QuestionDedupEntry[];
   config: GeneratedBatchConfig;
   subjectName: string;
   chapter: string | null;
@@ -303,7 +453,7 @@ async function runChunkPlanForBatch(params: {
     plan,
     targetIndices,
     priorCompleted,
-    existingContents,
+    existingEntries,
     config,
     subjectName,
     chapter,
@@ -313,10 +463,18 @@ async function runChunkPlanForBatch(params: {
   const mode: 'AUTO_ALL' | 'FIXED_COUNT' =
     config.generationMode === 'FIXED_COUNT' ? 'FIXED_COUNT' : 'AUTO_ALL';
 
+  const imageMap = new Map<string, string>();
+  for (const img of config.extractedImages ?? []) {
+    if (img.id && img.url) imageMap.set(img.id.toUpperCase(), img.url);
+  }
+
   activeBatchJobs.add(batchId);
   const completedSet = new Set<number>(priorCompleted);
-  const acceptedContents = [...existingContents];
-  let generatedTotal = existingContents.length;
+  const acceptedEntries: QuestionDedupEntry[] = [...existingEntries];
+  const acceptedContents: string[] = existingEntries.map((entry) =>
+    typeof entry === 'string' ? entry : entry.content,
+  );
+  let generatedTotal = existingEntries.length;
   const retryQueue: number[] = [];
   const stillFailed: number[] = [];
   let lastTransientError: unknown = null;
@@ -368,9 +526,11 @@ async function runChunkPlanForBatch(params: {
           questionType: config.questionType,
           difficulty: config.difficulty,
           existingQuestionContents: acceptedContents,
+          activeSectionTitle: step.sectionTitle ?? null,
+          imageMap,
         });
 
-        let uniqueQuestions = deduplicateGeneratedQuestions(rawGenerated, acceptedContents, 0.72);
+        let uniqueQuestions = deduplicateGeneratedQuestions(rawGenerated, acceptedEntries, 0.88);
         if (mode === 'AUTO_ALL' && generatedTotal + uniqueQuestions.length > MAX_AUTO_QUESTIONS) {
           uniqueQuestions = uniqueQuestions.slice(0, MAX_AUTO_QUESTIONS - generatedTotal);
         }
@@ -380,6 +540,7 @@ async function runChunkPlanForBatch(params: {
             uniqueQuestions.map((q) => ({
               batchId,
               content: q.content,
+              imageUrl: q.imageUrl ?? null,
               type: q.type,
               difficulty: q.difficulty,
               options: q.options,
@@ -395,6 +556,7 @@ async function runChunkPlanForBatch(params: {
           );
           for (const q of uniqueQuestions) {
             acceptedContents.push(q.content);
+            acceptedEntries.push({ content: q.content, options: q.options });
           }
           generatedTotal += uniqueQuestions.length;
         }
@@ -477,9 +639,11 @@ async function runChunkPlanForBatch(params: {
             questionType: config.questionType,
             difficulty: config.difficulty,
             existingQuestionContents: acceptedContents,
+            activeSectionTitle: step.sectionTitle ?? null,
+            imageMap,
           });
 
-          let uniqueQuestions = deduplicateGeneratedQuestions(rawGenerated, acceptedContents, 0.72);
+          let uniqueQuestions = deduplicateGeneratedQuestions(rawGenerated, acceptedEntries, 0.88);
           if (mode === 'AUTO_ALL' && generatedTotal + uniqueQuestions.length > MAX_AUTO_QUESTIONS) {
             uniqueQuestions = uniqueQuestions.slice(0, MAX_AUTO_QUESTIONS - generatedTotal);
           }
@@ -489,6 +653,7 @@ async function runChunkPlanForBatch(params: {
               uniqueQuestions.map((q) => ({
                 batchId,
                 content: q.content,
+                imageUrl: q.imageUrl ?? null,
                 type: q.type,
                 difficulty: q.difficulty,
                 options: q.options,
@@ -504,6 +669,7 @@ async function runChunkPlanForBatch(params: {
             );
             for (const q of uniqueQuestions) {
               acceptedContents.push(q.content);
+              acceptedEntries.push({ content: q.content, options: q.options });
             }
             generatedTotal += uniqueQuestions.length;
           }
@@ -527,20 +693,21 @@ async function runChunkPlanForBatch(params: {
       stillFailed.length === 0
     ) {
       const remaining = Math.min(config.count - generatedTotal, 20);
-      const richestChunk = [...plan].sort((a, b) => b.chunkText.length - a.chunkText.length)[0]
-        ?.chunkText;
-      if (richestChunk && remaining > 0) {
+      const richestStep = [...plan].sort((a, b) => b.chunkText.length - a.chunkText.length)[0];
+      if (richestStep?.chunkText && remaining > 0) {
         try {
           const extra = await generateQuestionsFromChunk({
-            chunkText: richestChunk,
+            chunkText: richestStep.chunkText,
             count: remaining,
             subjectName,
             chapter,
             questionType: config.questionType,
             difficulty: config.difficulty,
             existingQuestionContents: acceptedContents,
+            activeSectionTitle: richestStep.sectionTitle ?? null,
+            imageMap,
           });
-          const uniqueExtra = deduplicateGeneratedQuestions(extra, acceptedContents, 0.72).slice(
+          const uniqueExtra = deduplicateGeneratedQuestions(extra, acceptedEntries, 0.88).slice(
             0,
             remaining,
           );
@@ -549,6 +716,7 @@ async function runChunkPlanForBatch(params: {
               uniqueExtra.map((q) => ({
                 batchId,
                 content: q.content,
+                imageUrl: q.imageUrl ?? null,
                 type: q.type,
                 difficulty: q.difficulty,
                 options: q.options,
@@ -562,6 +730,10 @@ async function runChunkPlanForBatch(params: {
                 reviewStatus: 'PENDING',
               })),
             );
+            for (const q of uniqueExtra) {
+              acceptedContents.push(q.content);
+              acceptedEntries.push({ content: q.content, options: q.options });
+            }
             generatedTotal += uniqueExtra.length;
           }
         } catch (extraErr) {
@@ -683,25 +855,32 @@ async function processBatchAsync(params: {
     });
 
     // Stage 2: Analyzing & Chunking
+    const enrichedConfig: GeneratedBatchConfig = {
+      ...config,
+      ...(extracted.extractedImages.length > 0
+        ? { extractedImages: extracted.extractedImages }
+        : {}),
+    };
     await db
       .update(generatedBatches)
       .set({
+        config: enrichedConfig,
         extractedText: extracted.text,
         progressStage: 'ANALYZING',
       })
       .where(eq(generatedBatches.id, batchId));
 
-    const allChunks = chunkDocumentText(extracted.text, {
-      minWords: 320,
-      maxWords: 850,
-      overlapWords: 60,
+    const allChunks = chunkDocumentWithSections(extracted.text, {
+      minWords: 240,
+      maxWords: 520,
+      overlapWords: 50,
     });
 
     if (allChunks.length === 0) {
       throw new Error('Không tìm thấy nội dung văn bản phù hợp để phân tích.');
     }
 
-    const plan = buildChunkGenerationPlan(allChunks, mode, config.count, 150);
+    const plan = buildChunkGenerationPlan(allChunks, mode, config.count);
     const allIndices = plan.map((_, idx) => idx);
 
     await runChunkPlanForBatch({
@@ -709,8 +888,8 @@ async function processBatchAsync(params: {
       plan,
       targetIndices: allIndices,
       priorCompleted: new Set<number>(),
-      existingContents: [],
-      config,
+      existingEntries: [],
+      config: enrichedConfig,
       subjectName,
       chapter,
       usedOcr: extracted.usedOcr,
@@ -751,7 +930,9 @@ router.post(
         return;
       }
 
-      const extracted = await extractTextFromDocumentBuffer(file.buffer, ext);
+      const extracted = await extractTextFromDocumentBuffer(file.buffer, ext, {
+        extractImages: false,
+      });
       res.json({
         fileName: fixedName,
         totalPages: extracted.totalPages,
@@ -1158,10 +1339,10 @@ router.post(
         return;
       }
 
-      const allChunks = chunkDocumentText(sourceText, {
-        minWords: 320,
-        maxWords: 850,
-        overlapWords: 60,
+      const allChunks = chunkDocumentWithSections(sourceText, {
+        minWords: 240,
+        maxWords: 520,
+        overlapWords: 50,
       });
 
       if (allChunks.length === 0) {
@@ -1169,7 +1350,7 @@ router.post(
         return;
       }
 
-      const plan = buildChunkGenerationPlan(allChunks, mode, config.count, 150);
+      const plan = buildChunkGenerationPlan(allChunks, mode, config.count);
       const { targetIndices, priorCompleted } = computeResumeChunkIndices(
         plan.length,
         config,
@@ -1187,7 +1368,10 @@ router.post(
       }
 
       const existingRows = await db
-        .select({ content: generatedQuestions.content })
+        .select({
+          content: generatedQuestions.content,
+          options: generatedQuestions.options,
+        })
         .from(generatedQuestions)
         .where(eq(generatedQuestions.batchId, batchId));
 
@@ -1208,7 +1392,7 @@ router.post(
         plan,
         targetIndices,
         priorCompleted,
-        existingContents: existingRows.map((r) => r.content),
+        existingEntries: existingRows.map((r) => ({ content: r.content, options: r.options })),
         config,
         subjectName: batch.subjectName,
         chapter: batch.chapter,
@@ -1275,6 +1459,16 @@ const updateGeneratedQuestionSchema = z.object({
   explanation: z.string().trim().max(3000).optional().nullable(),
   groupTitle: z.string().trim().max(200).optional().nullable(),
   groupContext: z.string().trim().max(6000).optional().nullable(),
+  imageUrl: z
+    .string()
+    .trim()
+    .max(2000)
+    .refine(
+      (val) => !val || val.startsWith('/uploads/') || /^https?:\/\//i.test(val),
+      'Đường dẫn hình ảnh không hợp lệ.',
+    )
+    .optional()
+    .nullable(),
   reviewStatus: z.enum(['PENDING', 'APPROVED', 'REJECTED', 'EDITED']).optional(),
 });
 
@@ -1356,10 +1550,18 @@ router.patch(
           explanation: data.explanation ?? null,
           ...(data.groupTitle !== undefined ? { groupTitle: data.groupTitle || null } : {}),
           ...(data.groupContext !== undefined ? { groupContext: data.groupContext || null } : {}),
+          ...(data.imageUrl !== undefined ? { imageUrl: data.imageUrl || null } : {}),
           reviewStatus: data.reviewStatus ?? 'EDITED',
         })
         .where(eq(generatedQuestions.id, id))
         .returning();
+
+      if (data.imageUrl !== undefined && existing.savedQuestionId) {
+        await db
+          .update(questions)
+          .set({ imageUrl: data.imageUrl || null })
+          .where(eq(questions.id, existing.savedQuestionId));
+      }
 
       res.json({ question: updated });
     } catch (error) {
@@ -1465,14 +1667,21 @@ router.post(
         .from(generatedQuestions)
         .where(eq(generatedQuestions.batchId, existing.batchId));
 
+      const imageMap = new Map<string, string>();
+      for (const img of batch.config.extractedImages ?? []) {
+        if (img.id && img.url) imageMap.set(img.id.toUpperCase(), img.url);
+      }
+
       const replacement = await regenerateSingleQuestionFromChunk({
         chunkText,
         subjectName: batch.subjectName,
         chapter: batch.chapter,
+        activeSectionTitle: existing.groupTitle ?? null,
         questionType: batch.config.questionType,
         difficulty: batch.config.difficulty,
         previousContent: existing.content,
         otherContents: siblings.map((s) => s.content),
+        imageMap,
       });
 
       if (!replacement) {
@@ -1492,6 +1701,7 @@ router.post(
           explanation: replacement.explanation,
           groupTitle: replacement.groupTitle ?? existing.groupTitle ?? null,
           groupContext: replacement.groupContext ?? existing.groupContext ?? null,
+          imageUrl: replacement.imageUrl ?? existing.imageUrl ?? null,
           sourceExcerpt: replacement.sourceExcerpt,
           reviewStatus: 'PENDING',
         })
@@ -1637,7 +1847,7 @@ router.post(
           isCorrectTrue: s.isCorrectTrue,
         })),
         numericConfig: existing.numericConfig ?? null,
-        sourceContext: existing.sourceExcerpt || existing.chunkText || null,
+        sourceContext: existing.sourceExcerpt || existing.groupContext || null,
       });
 
       const stmtExpMap = new Map(
@@ -1901,6 +2111,7 @@ router.post(
               .values({
                 subjectId: batch.subjectId,
                 content: item.content,
+                imageUrl: item.imageUrl ?? null,
                 type: item.type,
                 difficulty: item.difficulty,
                 chapter: batch.chapter,
@@ -1940,6 +2151,7 @@ router.post(
               .values({
                 subjectId: batch.subjectId,
                 content: item.content,
+                imageUrl: item.imageUrl ?? null,
                 type: item.type,
                 difficulty: item.difficulty,
                 chapter: batch.chapter,
@@ -1973,6 +2185,7 @@ router.post(
             .values({
               subjectId: batch.subjectId,
               content: item.content,
+              imageUrl: item.imageUrl ?? null,
               type: item.type,
               difficulty: item.difficulty,
               chapter: batch.chapter,

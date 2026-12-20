@@ -27,7 +27,7 @@ const app = express();
 const PORT = Number(process.env['PORT'] || 3000);
 const UPLOADS_DIR = path.resolve(process.cwd(), 'uploads');
 
-for (const sub of ['', 'proctoring', 'essays', 'essays/annotated']) {
+for (const sub of ['', 'question-images', 'proctoring', 'essays', 'essays/annotated']) {
   const dir = sub ? path.resolve(UPLOADS_DIR, sub) : UPLOADS_DIR;
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true });

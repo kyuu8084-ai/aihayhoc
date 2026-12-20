@@ -89,6 +89,7 @@ const GENERATED_QUESTIONS_SCHEMA = {
           explanation: { type: 'string' },
           groupTitle: { type: 'string' },
           groupContext: { type: 'string' },
+          imageId: { type: 'string' },
           sourceExcerpt: { type: 'string' },
         },
         required: ['content', 'type', 'difficulty', 'explanation', 'sourceExcerpt'],
@@ -118,7 +119,18 @@ QUY TẮC BẮT BUỘC:
     - Với SHORT_ANSWER_NUMBER: ghi rõ từng bước tính toán để ra đáp án số chính xác kèm đơn vị.
 11. Trường "sourceExcerpt" phải trích nguyên văn 1-3 câu từ đoạn tài liệu nguồn chứng minh cho câu hỏi và đáp án.
 12. Không trùng lặp ý với các câu hỏi đã có trước đó.
-13. CÂU HỎI NHÓM (CÂU HỎI CHÙM / CHUNG NGỮ LIỆU): Nếu trên file có từ 2 câu hỏi trở lên cùng dựa vào chung một đoạn văn, bài đọc, tình huống, bảng số liệu, hội thoại hoặc dữ kiện chung (ví dụ: "Đọc đoạn văn sau và trả lời các câu 1–4", "Dựa vào thông tin dưới đây trả lời câu 5, 6", "Read the following passage..."), HÃY gán CÙNG MỘT "groupTitle" ngắn gọn giống hệt nhau (ví dụ: "Đoạn văn 1: Quang hợp ở thực vật", "Dữ kiện câu 1–4") và cùng một "groupContext" chứa đầy đủ nguyên văn đoạn ngữ liệu chung đó cho TẤT CẢ các câu hỏi thuộc nhóm. Với câu hỏi độc lập không thuộc nhóm nào, bỏ qua hoặc để chuỗi rỗng cho "groupTitle" và "groupContext".`;
+13. NHẬN DIỆN NHÓM / BÀI / CHƯƠNG / CÂU HỎI CHÙM ("groupTitle" & "groupContext"):
+    - Trường hợp A — Tiêu đề bài/chương/phần/chủ đề (RẤT QUAN TRỌNG): Nếu tài liệu có tiêu đề phân nhóm như "BÀI 1: ĐỐI TƯỢNG, NHIỆM VỤ, PHƯƠNG PHÁP NGHIÊN CỨU MÔN HỌC", "CHƯƠNG 2: ...", "PHẦN I: ...", "CHỦ ĐỀ 1: ...", "I. ...", "UNIT 1: ..." thì BẮT BUỘC gán NGUYÊN VĂN tiêu đề đó (chuẩn hóa khoảng trắng gọn gàng) vào trường "groupTitle" cho TẤT CẢ các câu hỏi nằm dưới tiêu đề đó cho đến khi gặp tiêu đề mới! (Với tiêu đề bài/chương thông thường không kèm đoạn văn đọc hiểu, để "groupContext" là chuỗi rỗng "").
+    - Trường hợp B — Câu hỏi chùm chung ngữ liệu: Nếu có từ 2 câu hỏi trở lên cùng dựa vào chung một đoạn văn, bài đọc, tình huống, bảng số liệu, hội thoại hoặc dữ kiện chung (ví dụ: "Đọc đoạn văn sau và trả lời các câu 1–4", "Read the following passage..."), hãy gán cùng một "groupTitle" ngắn gọn giống hệt nhau (ví dụ: "Đoạn văn 1: Quang hợp ở thực vật") và cùng một "groupContext" chứa đầy đủ nguyên văn đoạn ngữ liệu chung đó cho TẤT CẢ các câu hỏi thuộc nhóm.
+14. TRÍCH XUẤT ĐẦY ĐỦ 100% CÂU HỎI CÓ SẴN TRONG FILE:
+    - Nếu đoạn văn bản chứa sẵn danh sách câu hỏi (kể cả có nhiều khoảng trắng hoặc xuống dòng giữa nhãn số và nội dung như "Câu  1\\nĐối tượng được miễn học...", "Câu 1.", "Câu 1:", "Question 1:"), PHẢI trích xuất TOÀN BỘ từng câu hỏi theo đúng thứ tự, TUYỆT ĐỐI KHÔNG bỏ sót hay gộp bất kỳ câu nào.
+    - Giữ nguyên câu chữ đề bài và các phương án A/B/C/D/... (loại bỏ tiền tố "Câu 1", "A.", "B." thừa ở đầu mỗi phương án).
+    - Nếu tệp KHÔNG đánh dấu sẵn đáp án đúng (không in đậm/gạch chân/không có bảng đáp án), hãy vận dụng kiến thức chuẩn của môn học để xác định chính xác đáp án đúng và giải thích rõ ràng vì sao đáp án đó đúng — tuyệt đối KHÔNG bỏ qua câu hỏi chỉ vì thiếu ký hiệu đáp án.
+    - Nếu file có cả câu nhiều đáp án, đúng/sai (a,b,c,d), hay trả lời số, hãy gán đúng "type" tương ứng để không làm mất câu hỏi.
+15. GẮN HÌNH ẢNH CHO CÂU HỎI ("imageId"):
+    - Nếu trong văn bản có mã hình ảnh dạng [[IMAGE:IMG_1]], [[IMAGE:IMG_2]], ... nằm ngay trong câu hỏi đó (hoặc ngay dưới đề bài, hoặc ở dòng [Hình đính kèm trang ...:] tương ứng với câu có đề cập "hình bên", "hình vẽ", "đồ thị", "sơ đồ", "hình dưới đây", "bảng sau", ...), hãy trả về mã đó (VD: "IMG_1", KHÔNG kèm dấu ngoặc [[IMAGE:...]]) trong trường "imageId" của đúng câu hỏi đó.
+    - TUYỆT ĐỐI KHÔNG chép chuỗi [[IMAGE:...]] vào trường "content", "options", "statements" hay "explanation".
+    - Nếu câu hỏi không có hình ảnh liên quan, để "imageId" là chuỗi rỗng "".`;
 
 function describeRequestedType(type: AiQuestionTypeRequest): string {
   switch (type) {
@@ -285,31 +297,37 @@ export async function generateQuestionsFromChunk(params: {
   count: number | 'ALL';
   subjectName: string;
   chapter?: string | null;
+  activeSectionTitle?: string | null;
   questionType: AiQuestionTypeRequest;
   difficulty: AiDifficultyRequest;
   existingQuestionContents?: string[];
+  imageMap?: Map<string, string> | Record<string, string>;
 }): Promise<NormalizedGeneratedQuestion[]> {
   const ai = getAiClient();
 
   const existingHint =
     params.existingQuestionContents && params.existingQuestionContents.length > 0
-      ? `\n\nDANH SÁCH CÂU HỎI ĐÃ TẠO (KHÔNG ĐƯỢC LẶP LẠI Ý):\n${params.existingQuestionContents
-          .slice(-30)
+      ? `\n\nDANH SÁCH CÂU HỎI ĐÃ TẠO Ở CÁC PHẦN TRƯỚC (KHÔNG TRÍCH XUẤT LẶP LẠI CÂU GIỐNG HỆT):\n${params.existingQuestionContents
+          .slice(-20)
           .map((c, idx) => `${idx + 1}. ${c}`)
           .join('\n')}`
       : '';
 
+  const sectionHint = params.activeSectionTitle?.trim()
+    ? `\nTiêu đề nhóm / bài hiện tại đầu đoạn này: "${params.activeSectionTitle.trim()}" (gán vào "groupTitle" cho các câu thuộc nhóm này cho đến khi trong đoạn xuất hiện tiêu đề BÀI/CHƯƠNG/PHẦN/CHỦ ĐỀ mới).`
+    : '';
+
   const countInstruction =
     params.count === 'ALL'
-      ? `Số lượng câu hỏi: TẠO HẾT TẤT CẢ các câu hỏi trắc nghiệm có thể khai thác từ đoạn tài liệu này (KHÔNG bỏ sót bất kỳ định nghĩa, công thức, định luật hay ý chính nào; nếu đoạn văn bản đã chứa sẵn danh sách câu hỏi/bài tập thì trích xuất và chuẩn hóa ĐẦY ĐỦ toàn bộ mọi câu hỏi có trong đoạn này).`
+      ? `Số lượng câu hỏi: TẠO/TRÍCH XUẤT HẾT TẤT CẢ 100% câu hỏi từ đoạn tài liệu này (KHÔNG bỏ sót bất kỳ câu đánh số nào như "Câu 1", "Câu  2", ... hay bất kỳ định nghĩa, công thức, ý chính nào).`
       : `Số lượng câu hỏi cần tạo từ đoạn văn bản này: ${params.count} câu.`;
 
   const endingInstruction =
     params.count === 'ALL'
-      ? `Hãy tạo đầy đủ toàn bộ câu hỏi chất lượng cao bao phủ trọn vẹn mọi kiến thức quan trọng trong đoạn tài liệu trên.`
+      ? `Hãy trả về đầy đủ toàn bộ từng câu hỏi có trong đoạn tài liệu trên kèm đúng "groupTitle" của nhóm/bài chứa câu hỏi đó.`
       : `Hãy tạo tối đa ${params.count} câu hỏi chất lượng cao (nếu đoạn văn bản ngắn không đủ kiến thức để tạo đủ ${params.count} câu khác biệt, chỉ tạo số câu thực sự có ý nghĩa).`;
 
-  const userPrompt = `Môn học: ${params.subjectName}${params.chapter ? `\nChương/Chuyên đề: ${params.chapter}` : ''}
+  const userPrompt = `Môn học: ${params.subjectName}${params.chapter ? `\nChương/Chuyên đề: ${params.chapter}` : ''}${sectionHint}
 ${countInstruction}
 Yêu cầu dạng câu hỏi: ${describeRequestedType(params.questionType)}
 Yêu cầu độ khó: ${describeRequestedDifficulty(params.difficulty)}${existingHint}
@@ -343,6 +361,8 @@ ${endingInstruction}`;
       requestedType: params.questionType,
       requestedDifficulty: params.difficulty,
       chunkText: params.chunkText,
+      defaultSectionTitle: params.activeSectionTitle ?? null,
+      imageMap: params.imageMap,
     });
   });
 }
@@ -351,10 +371,12 @@ export async function regenerateSingleQuestionFromChunk(params: {
   chunkText: string;
   subjectName: string;
   chapter?: string | null;
+  activeSectionTitle?: string | null;
   questionType: AiQuestionTypeRequest;
   difficulty: AiDifficultyRequest;
   previousContent: string;
   otherContents: string[];
+  imageMap?: Map<string, string> | Record<string, string>;
 }): Promise<NormalizedGeneratedQuestion | null> {
   const ai = getAiClient();
 
@@ -364,7 +386,11 @@ export async function regenerateSingleQuestionFromChunk(params: {
     .map((c, idx) => `${idx + 1}. ${c}`)
     .join('\n');
 
-  const prompt = `Môn học: ${params.subjectName}${params.chapter ? `\nChương/Chuyên đề: ${params.chapter}` : ''}
+  const sectionHint = params.activeSectionTitle?.trim()
+    ? `\nTiêu đề nhóm / bài hiện tại: "${params.activeSectionTitle.trim()}" (giữ nguyên vào "groupTitle" nếu câu hỏi vẫn thuộc phần này).`
+    : '';
+
+  const prompt = `Môn học: ${params.subjectName}${params.chapter ? `\nChương/Chuyên đề: ${params.chapter}` : ''}${sectionHint}
 Hãy tạo ĐÚNG 1 câu hỏi hoàn toàn MỚI và KHÁC BIỆT để thay thế câu hỏi cũ.
 Yêu cầu dạng câu hỏi: ${describeRequestedType(params.questionType)}
 Yêu cầu độ khó: ${describeRequestedDifficulty(params.difficulty)}
@@ -399,6 +425,8 @@ ${params.chunkText}
       requestedType: params.questionType,
       requestedDifficulty: params.difficulty,
       chunkText: params.chunkText,
+      defaultSectionTitle: params.activeSectionTitle ?? null,
+      imageMap: params.imageMap,
     });
     return normalized[0] ?? null;
   });

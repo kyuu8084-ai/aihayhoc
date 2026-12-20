@@ -32,6 +32,7 @@ interface AppShellProps {
   title: string;
   breadcrumb?: string;
   action?: ReactNode;
+  immersiveBackdrop?: ReactNode;
   children: ReactNode;
 }
 
@@ -50,8 +51,45 @@ interface NotificationItem {
   createdAt: string;
 }
 
-export function AppShell({ title, breadcrumb, action, children }: AppShellProps) {
+export function AppShell({ title, breadcrumb, action, immersiveBackdrop, children }: AppShellProps) {
   const { user, logout, darkMode, toggleDarkMode, apiFetch } = useAuthStore();
+  const isImmersive = Boolean(immersiveBackdrop);
+  const roleTheme =
+    user?.role === 'STUDENT'
+      ? {
+          shellBg: 'bg-[#f1f8f7] dark:bg-[#091315] text-slate-900 dark:text-slate-100',
+          sidebarBg: 'bg-white dark:bg-[#0e1b1e] border-teal-200/70 dark:border-teal-900/50',
+          headerBg: 'bg-white/95 dark:bg-[#0e1b1e]/95 border-teal-200/70 dark:border-teal-900/50',
+          border: 'border-teal-200/70 dark:border-teal-900/50',
+          brandIcon: 'text-teal-600 dark:text-teal-400',
+          activeNav: 'bg-teal-600 text-white dark:bg-teal-600',
+          inactiveNav: 'text-slate-700 dark:text-slate-300 hover:bg-teal-50 dark:hover:bg-teal-950/50',
+          linkHover: 'hover:text-teal-700 dark:hover:text-teal-400',
+          portalLabel: 'Cổng học sinh',
+        }
+      : user?.role === 'PARENT'
+        ? {
+            shellBg: 'bg-[#faf6f0] dark:bg-[#14110d] text-stone-900 dark:text-stone-100',
+            sidebarBg: 'bg-[#fffcf7] dark:bg-[#1c1712] border-stone-200 dark:border-stone-800',
+            headerBg: 'bg-[#fffcf7]/95 dark:bg-[#1c1712]/95 border-stone-200 dark:border-stone-800',
+            border: 'border-stone-200 dark:border-stone-800',
+            brandIcon: 'text-amber-700 dark:text-amber-400',
+            activeNav: 'bg-amber-700 text-white dark:bg-amber-600',
+            inactiveNav: 'text-stone-700 dark:text-stone-300 hover:bg-amber-50 dark:hover:bg-amber-950/40',
+            linkHover: 'hover:text-amber-700 dark:hover:text-amber-400',
+            portalLabel: 'Cổng phụ huynh',
+          }
+        : {
+            shellBg: 'bg-[#f4f6fb] dark:bg-[#0d101c] text-slate-900 dark:text-slate-100',
+            sidebarBg: 'bg-white dark:bg-[#121728] border-slate-200 dark:border-slate-800',
+            headerBg: 'bg-white/95 dark:bg-[#121728]/95 border-slate-200 dark:border-slate-800',
+            border: 'border-slate-200 dark:border-slate-800',
+            brandIcon: 'text-indigo-700 dark:text-indigo-400',
+            activeNav: 'bg-indigo-700 text-white dark:bg-indigo-600',
+            inactiveNav: 'text-slate-700 dark:text-slate-300 hover:bg-indigo-50/70 dark:hover:bg-indigo-950/50',
+            linkHover: 'hover:text-indigo-700 dark:hover:text-indigo-400',
+            portalLabel: user?.role === 'ADMIN' ? 'Cổng quản trị' : 'Cổng giáo viên',
+          };
   const location = useLocation();
   const navigate = useNavigate();
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -174,8 +212,12 @@ export function AppShell({ title, breadcrumb, action, children }: AppShellProps)
             onClick={onNavigate}
             className={`flex items-center gap-3 px-3.5 py-2.5 rounded-lg text-sm font-medium transition-colors whitespace-nowrap ${
               active
-                ? 'bg-blue-700 text-white dark:bg-blue-600'
-                : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/80'
+                ? isImmersive
+                  ? 'bg-[#7c4dff] text-white'
+                  : roleTheme.activeNav
+                : isImmersive
+                  ? 'text-[#c8c8d4] hover:bg-white/[0.06] hover:text-white'
+                  : roleTheme.inactiveNav
             }`}
           >
             <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
@@ -187,41 +229,89 @@ export function AppShell({ title, breadcrumb, action, children }: AppShellProps)
   );
 
   return (
-    <div className="min-h-screen flex bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+    <div
+      className={`min-h-screen flex ${
+        isImmersive ? 'bg-[#0b0b11] text-white' : roleTheme.shellBg
+      }`}
+    >
       {/* Desktop Sidebar */}
-      <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:shrink-0 border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
-        <div className="h-16 px-5 flex items-center border-b border-slate-200 dark:border-slate-800">
+      <aside
+        className={`hidden lg:flex lg:flex-col lg:w-64 lg:shrink-0 relative z-20 border-r ${
+          isImmersive
+            ? 'border-white/[0.06] bg-[#12131a]/95 text-slate-100'
+            : roleTheme.sidebarBg
+        }`}
+      >
+        <div
+          className={`h-16 px-5 flex items-center justify-between border-b ${
+            isImmersive ? 'border-white/[0.06]' : roleTheme.border
+          }`}
+        >
           <Link
             to={homePath}
-            className="flex items-center gap-2.5 text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0"
+            className={`flex items-center gap-2.5 text-lg font-bold tracking-tight whitespace-nowrap shrink-0 ${
+              isImmersive ? 'text-white' : 'text-slate-900 dark:text-white'
+            }`}
           >
-            <GraduationCap className="w-5 h-5 text-blue-700 dark:text-blue-400" aria-hidden="true" />
+            <GraduationCap
+              className={`w-5 h-5 ${
+                isImmersive ? 'text-[#8f66ff]' : roleTheme.brandIcon
+              }`}
+              aria-hidden="true"
+            />
             <span>OnThi247</span>
           </Link>
         </div>
 
-        <div className="flex-1 p-4 overflow-y-auto">{renderNavLinks()}</div>
+        <div className="flex-1 p-4 overflow-y-auto space-y-4">
+          {user && !isImmersive && (
+            <p className="px-3.5 text-xs font-medium text-slate-500 dark:text-slate-400">
+              {roleTheme.portalLabel}
+            </p>
+          )}
+          {renderNavLinks()}
+        </div>
 
         {user && (
-          <div className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
+          <div
+            className={`p-4 border-t space-y-3 ${
+              isImmersive ? 'border-white/[0.06]' : roleTheme.border
+            }`}
+          >
             <div className="px-2">
-              <p className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+              <p
+                className={`text-sm font-semibold truncate ${
+                  isImmersive ? 'text-white' : 'text-slate-900 dark:text-slate-100'
+                }`}
+              >
                 {user.name}
               </p>
-              <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+              <p
+                className={`text-xs truncate ${
+                  isImmersive ? 'text-[#a3a3b2]' : 'text-slate-500 dark:text-slate-400'
+                }`}
+              >
                 {formatRoleLabel(user.role)} · {user.email}
               </p>
             </div>
             <Link
               to="/privacy"
-              className="block px-3.5 py-1.5 text-xs text-slate-500 dark:text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 transition-colors"
+              className={`block px-3.5 py-1.5 text-xs transition-colors ${
+                isImmersive
+                  ? 'text-[#a3a3b2] hover:text-[#c9b8ff]'
+                  : `text-slate-500 dark:text-slate-400 ${roleTheme.linkHover}`
+              }`}
             >
               Chính sách bảo mật
             </Link>
             <button
               type="button"
               onClick={handleLogout}
-              className="w-full flex items-center gap-2.5 px-3.5 py-2 rounded-lg text-sm font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+              className={`w-full flex items-center gap-2.5 px-3.5 py-2 rounded-lg text-sm font-medium transition-colors whitespace-nowrap ${
+                isImmersive
+                  ? 'text-[#c8c8d4] hover:bg-white/[0.06] hover:text-white'
+                  : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
             >
               <LogOut className="w-4 h-4 shrink-0" aria-hidden="true" />
               <span>Đăng xuất</span>
@@ -238,9 +328,12 @@ export function AppShell({ title, breadcrumb, action, children }: AppShellProps)
             onClick={() => setMobileOpen(false)}
             aria-hidden="true"
           />
-          <aside className="relative w-72 max-w-[85vw] bg-white dark:bg-slate-900 h-full flex flex-col border-r border-slate-200 dark:border-slate-800 z-10">
-            <div className="h-16 px-5 flex items-center justify-between border-b border-slate-200 dark:border-slate-800">
-              <span className="text-lg font-bold tracking-tight">OnThi247</span>
+          <aside className={`relative w-72 max-w-[85vw] h-full flex flex-col border-r z-10 ${roleTheme.sidebarBg}`}>
+            <div className={`h-16 px-5 flex items-center justify-between border-b ${roleTheme.border}`}>
+              <span className="text-lg font-bold tracking-tight flex items-center gap-2">
+                <GraduationCap className={`w-5 h-5 ${roleTheme.brandIcon}`} aria-hidden="true" />
+                <span>OnThi247</span>
+              </span>
               <button
                 type="button"
                 onClick={() => setMobileOpen(false)}
@@ -250,11 +343,16 @@ export function AppShell({ title, breadcrumb, action, children }: AppShellProps)
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <div className="flex-1 p-4 overflow-y-auto">
+            <div className="flex-1 p-4 overflow-y-auto space-y-3">
+              {user && (
+                <p className="px-3.5 text-xs font-medium text-slate-500 dark:text-slate-400">
+                  {roleTheme.portalLabel}
+                </p>
+              )}
               {renderNavLinks(() => setMobileOpen(false))}
             </div>
             {user && (
-              <div className="p-4 border-t border-slate-200 dark:border-slate-800">
+              <div className={`p-4 border-t ${roleTheme.border}`}>
                 <button
                   type="button"
                   onClick={handleLogout}
@@ -270,22 +368,43 @@ export function AppShell({ title, breadcrumb, action, children }: AppShellProps)
       )}
 
       {/* Main Content */}
-      <div className="flex-1 flex flex-col min-w-0">
-        <header className="h-16 px-4 sm:px-6 lg:px-8 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-4 relative z-20">
+      <div className="flex-1 flex flex-col min-w-0 relative">
+        {immersiveBackdrop}
+        <header
+          className={`h-16 px-4 sm:px-6 lg:px-8 border-b flex items-center justify-between gap-4 relative z-20 ${
+            isImmersive
+              ? 'border-white/[0.06] bg-[#12131a]/88 text-white'
+              : roleTheme.headerBg
+          }`}
+        >
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setMobileOpen(true)}
               aria-label="Mở menu điều hướng"
-              className="lg:hidden p-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+              className={`lg:hidden p-2 rounded-lg border ${
+                isImmersive
+                  ? 'border-white/10 text-white hover:bg-white/10'
+                  : 'border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
             >
               <Menu className="w-5 h-5" />
             </button>
             <div className="min-w-0">
               {breadcrumb && (
-                <p className="text-xs text-slate-500 dark:text-slate-400 truncate">{breadcrumb}</p>
+                <p
+                  className={`text-xs truncate ${
+                    isImmersive ? 'text-[#a3a3b2]' : 'text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  {breadcrumb}
+                </p>
               )}
-              <h1 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white truncate">
+              <h1
+                className={`text-base sm:text-lg font-bold truncate ${
+                  isImmersive ? 'text-white' : 'text-slate-900 dark:text-white'
+                }`}
+              >
                 {title}
               </h1>
             </div>
@@ -298,7 +417,11 @@ export function AppShell({ title, breadcrumb, action, children }: AppShellProps)
                   type="button"
                   onClick={() => setNotifOpen((prev) => !prev)}
                   aria-label="Thông báo"
-                  className="relative p-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                  className={`relative p-2 rounded-lg border transition-colors ${
+                    isImmersive
+                      ? 'border-white/10 text-[#c8c8d4] hover:bg-white/[0.08] hover:text-white'
+                      : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
                 >
                   <Bell className="w-4 h-4" />
                   {unreadCount > 0 && (
@@ -365,7 +488,11 @@ export function AppShell({ title, breadcrumb, action, children }: AppShellProps)
               type="button"
               onClick={toggleDarkMode}
               aria-label={darkMode ? 'Chuyển sang giao diện sáng' : 'Chuyển sang giao diện tối'}
-              className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              className={`p-2 rounded-lg border transition-colors ${
+                isImmersive
+                  ? 'border-white/10 text-[#c8c8d4] hover:bg-white/[0.08] hover:text-white'
+                  : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
             >
               {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
             </button>
@@ -373,7 +500,7 @@ export function AppShell({ title, breadcrumb, action, children }: AppShellProps)
           </div>
         </header>
 
-        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto">
+        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto relative z-10">
           {children}
         </main>
         <OfflineIndicator />

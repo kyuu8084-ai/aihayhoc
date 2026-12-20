@@ -46,8 +46,44 @@ export interface NormalizedGeneratedQuestion {
   explanation: string;
   groupTitle?: string | null;
   groupContext?: string | null;
+  imageUrl?: string | null;
   sourceExcerpt: string;
   chunkText: string;
+}
+
+const IMAGE_MARKER_REGEX = /\[\[IMAGE:(IMG_\d+)\]\]/gi;
+
+export function stripImageMarkers(text: string): string {
+  return text
+    .replace(IMAGE_MARKER_REGEX, '')
+    .replace(/\[Hình đính kèm trang\s+\d+:\s*\]/gi, '')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+export function extractImageIdsFromText(text: string): string[] {
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  const re = new RegExp(IMAGE_MARKER_REGEX.source, 'gi');
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const id = m[1].toUpperCase();
+    if (!seen.has(id)) {
+      seen.add(id);
+      ids.push(id);
+    }
+  }
+  return ids;
+}
+
+function isImageMarkerOnlyLine(line: string): boolean {
+  const t = line.trim();
+  if (!t) return false;
+  return (
+    /^(?:\[\[IMAGE:IMG_\d+\]\]\s*)+$/i.test(t) ||
+    /^\[Hình đính kèm trang\s+\d+:\s*(?:\[\[IMAGE:IMG_\d+\]\]\s*)+\]$/i.test(t)
+  );
 }
 
 /**
@@ -112,72 +148,333 @@ function takeTailWords(text: string, maxWords: number): string {
   return picked.join(' ').trim();
 }
 
-/**
- * Splits extracted document text into semantic chunks (~400-900 words)
- * respecting headings and paragraph/sentence boundaries with slight overlap.
- */
-export function chunkDocumentText(
-  rawText: string,
-  opts: { minWords?: number; maxWords?: number; overlapWords?: number } = {},
-): string[] {
-  const minWords = opts.minWords ?? 350;
-  const maxWords = opts.maxWords ?? 850;
-  const overlapWords = opts.overlapWords ?? 60;
+export interface DocumentChunk {
+  chunkText: string;
+  sectionTitle: string | null;
+  sectionTitlesInChunk: string[];
+}
 
-  const normalized = rawText
+export function cleanExtractedDocumentText(rawText: string): string {
+  return rawText
     .replace(/\r\n/g, '\n')
     .replace(/\u00a0/g, ' ')
+    .replace(/^[ \t]*--\s*\d+\s+of\s+\d+\s*--[ \t]*$/gim, '')
+    .replace(/^[ \t]*(?:trang|page)\s+\d+(?:\s*\/\s*\d+|\s+of\s+\d+)?[ \t]*$/gim, '')
+    .replace(/[ \t]+\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
+}
 
+const QUESTION_START_RE = /^(?:câu|question|q\.|c\.)\s*\d+(?:\s*[.:)\-–/]|(?:\s*$|\s+))/i;
+const OPTION_LINE_RE = /^[A-F]\s*[.):\-–]\s+/;
+
+export function isQuestionStartLine(line: string): boolean {
+  const trimmed = line.replace(/\s+/g, ' ').trim();
+  if (!trimmed || trimmed.length > 500) return false;
+  if (OPTION_LINE_RE.test(trimmed)) return false;
+  return QUESTION_START_RE.test(trimmed);
+}
+
+/**
+ * Detects structural lesson/chapter/part/unit/group headings in Vietnamese or English exam docs,
+ * e.g. "BÀI 1: ĐỐI TƯỢNG, NHIỆM VỤ, PHƯƠNG PHÁP NGHIÊN CỨU MÔN HỌC",
+ * "CHƯƠNG II: ...", "PHẦN I: ...", "CHỦ ĐỀ 1: ...", "I. ...", "# Heading".
+ */
+export function detectSectionHeading(rawLine: string): string | null {
+  const withoutMd = rawLine.replace(/^#{1,4}\s+/, '').trim();
+  const line = withoutMd.replace(/\s+/g, ' ').trim();
+  if (!line || line.length < 4 || line.length > 200) return null;
+  if (isImageMarkerOnlyLine(line)) return null;
+  if (QUESTION_START_RE.test(line)) return null;
+  if (OPTION_LINE_RE.test(line)) return null;
+  if (/[?؟]\s*$/.test(line)) return null;
+
+  const hadMarkdownHash = /^#{1,4}\s+/.test(rawLine.trim());
+
+  // Explicit Vietnamese / English structural headings (BÀI 1: ..., CHƯƠNG 2: ..., PHẦN I: ...)
+  const explicitHeadingRe =
+    /^(?:bài\s+học|bài|chương|phần|chủ\s+đề|chuyên\s+đề|mục|nhóm|dạng|unit|chapter|section|lesson|part|topic)\s+(?:[IVXLC]+|\d+|[A-Z])(?:\.\d+)?\s*(?:[:.\-–—]|\s+)/i;
+
+  if (explicitHeadingRe.test(line)) {
+    // Guard against inline math/exercise items like "Bài 1: Tính 2 + 2 = ?" or long prose sentences ending with "."
+    const isLessonKeyword = /^(?:bài\s+học|chương|phần|chủ\s+đề|chuyên\s+đề|mục|nhóm|unit|chapter|section|lesson|part|topic)\b/i.test(line);
+    const hasAllCapsBody = (() => {
+      const letters = line.replace(/[^A-Za-zÀ-Ỹà-ỹ]/g, '');
+      if (letters.length < 6) return false;
+      const upper = letters.replace(/[^A-ZÀ-Ỹ]/g, '').length;
+      return upper / letters.length >= 0.65;
+    })();
+    const looksLikeTitle =
+      hadMarkdownHash ||
+      isLessonKeyword ||
+      hasAllCapsBody ||
+      /^bài\s+\d+\s*[:.\-–—]\s*[^?]+$/i.test(line);
+    if (looksLikeTitle) {
+      return line;
+    }
+  }
+
+  // Roman numeral headings (e.g., "I. TRẮC NGHIỆM KHÁCH QUAN", "II. TỰ LUẬN")
+  if (/^[IVXLC]{1,6}\.\s+[A-ZÀ-Ỹ]/.test(line) && line.length <= 150) {
+    const letters = line.replace(/[^A-Za-zÀ-Ỹà-ỹ]/g, '');
+    const upper = letters.replace(/[^A-ZÀ-Ỹ]/g, '').length;
+    if (hadMarkdownHash || (letters.length >= 4 && upper / letters.length >= 0.55)) {
+      return line;
+    }
+  }
+
+  // Explicit markdown heading from Word H1-H4
+  if (hadMarkdownHash && line.length >= 4 && line.length <= 180) {
+    return line;
+  }
+
+  return null;
+}
+
+function isNumberedQuestionDocument(lines: string[]): boolean {
+  let count = 0;
+  for (const line of lines) {
+    if (isQuestionStartLine(line)) {
+      count += 1;
+      if (count >= 2) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Splits extracted document text into semantic chunks while:
+ * 1. Tracking the active lesson/section heading (e.g. "BÀI 1: ...") across chunks.
+ * 2. Splitting numbered exam files cleanly on question/section boundaries so NO question is cut in half.
+ */
+export function chunkDocumentWithSections(
+  rawText: string,
+  opts: { minWords?: number; maxWords?: number; overlapWords?: number } = {},
+): DocumentChunk[] {
+  const minWords = opts.minWords ?? 240;
+  const maxWords = opts.maxWords ?? 520;
+  const overlapWords = opts.overlapWords ?? 50;
+
+  const normalized = cleanExtractedDocumentText(rawText);
   if (!normalized) return [];
 
+  const allLines = normalized.split('\n');
+  const structuredExam = isNumberedQuestionDocument(allLines);
+
+  if (structuredExam) {
+    // Build atomic blocks: each section heading or each full question block (Câu N + stem + options)
+    interface AtomicBlock {
+      text: string;
+      sectionTitle: string | null;
+      isHeading: boolean;
+      headingText: string | null;
+    }
+
+    const blocks: AtomicBlock[] = [];
+    let currentSection: string | null = null;
+    let currentLines: string[] = [];
+
+    const flushCurrentBlock = () => {
+      const joined = currentLines.join('\n').trim();
+      currentLines = [];
+      if (!joined) return;
+      blocks.push({
+        text: joined,
+        sectionTitle: currentSection,
+        isHeading: false,
+        headingText: null,
+      });
+    };
+
+    for (const rawLine of allLines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) {
+        if (currentLines.length > 0 && currentLines[currentLines.length - 1] !== '') {
+          currentLines.push('');
+        }
+        continue;
+      }
+
+      const detectedHeading = detectSectionHeading(rawLine);
+      if (detectedHeading) {
+        flushCurrentBlock();
+        currentSection = detectedHeading;
+        blocks.push({
+          text: detectedHeading,
+          sectionTitle: detectedHeading,
+          isHeading: true,
+          headingText: detectedHeading,
+        });
+        continue;
+      }
+
+      if (isQuestionStartLine(trimmed)) {
+        flushCurrentBlock();
+        currentLines.push(trimmed);
+        continue;
+      }
+
+      currentLines.push(trimmed);
+    }
+    flushCurrentBlock();
+
+    const chunks: DocumentChunk[] = [];
+    let bufBlocks: AtomicBlock[] = [];
+    let bufWords = 0;
+    let chunkStartSection: string | null = null;
+
+    const flushChunk = () => {
+      // Avoid emitting a chunk that contains ONLY a bare heading with no content
+      const hasBody = bufBlocks.some((b) => !b.isHeading);
+      if (!hasBody && bufBlocks.length > 0) {
+        return;
+      }
+      const text = bufBlocks
+        .map((b) => b.text)
+        .join('\n\n')
+        .trim();
+      if (!text) return;
+
+      const headingsInChunk = Array.from(
+        new Set(
+          bufBlocks
+            .map((b) => b.sectionTitle)
+            .filter((t): t is string => Boolean(t)),
+        ),
+      );
+      chunks.push({
+        chunkText: text,
+        sectionTitle: chunkStartSection ?? headingsInChunk[0] ?? null,
+        sectionTitlesInChunk: headingsInChunk,
+      });
+      bufBlocks = [];
+      bufWords = 0;
+      chunkStartSection = null;
+    };
+
+    for (const block of blocks) {
+      const blockWords = countWords(block.text);
+
+      // Start a fresh chunk on a new section heading if the current chunk already has body content
+      if (block.isHeading && bufBlocks.some((b) => !b.isHeading) && bufWords >= 40) {
+        flushChunk();
+      }
+
+      // Split strictly BEFORE adding a full question that would exceed maxWords
+      if (
+        !block.isHeading &&
+        bufBlocks.some((b) => !b.isHeading) &&
+        bufWords + blockWords > maxWords
+      ) {
+        flushChunk();
+      }
+
+      if (bufBlocks.length === 0) {
+        chunkStartSection = block.sectionTitle;
+      }
+      bufBlocks.push(block);
+      bufWords += blockWords;
+    }
+
+    if (bufBlocks.some((b) => !b.isHeading)) {
+      flushChunk();
+    } else if (bufBlocks.length > 0 && chunks.length > 0) {
+      // Trailing bare heading (rare) - append nothing harmful
+    }
+
+    if (chunks.length > 0) {
+      return chunks;
+    }
+  }
+
+  // Narrative/textbook document fallback: paragraph chunking with active section heading tracking
   const rawSegments = normalized
     .split(/\n\s*\n|\n(?=#{1,4}\s)/)
     .map((s) => s.trim())
     .filter(Boolean);
 
-  const units: string[] = [];
+  interface TaggedUnit {
+    text: string;
+    sectionTitle: string | null;
+  }
+
+  const units: TaggedUnit[] = [];
+  let runningSection: string | null = null;
+
   for (const seg of rawSegments) {
+    const segLines = seg.split('\n');
+    const firstLineHeading = detectSectionHeading(segLines[0] ?? '');
+    if (firstLineHeading) {
+      runningSection = firstLineHeading;
+    }
+
     if (countWords(seg) <= maxWords) {
-      units.push(seg);
+      units.push({ text: seg, sectionTitle: runningSection });
     } else {
       const sentences = splitParagraphIntoSentences(seg);
       let buf = '';
       for (const sentence of sentences) {
         const next = buf ? `${buf} ${sentence}` : sentence;
         if (buf && countWords(next) > maxWords) {
-          units.push(buf);
+          units.push({ text: buf, sectionTitle: runningSection });
           buf = sentence;
         } else {
           buf = next;
         }
       }
-      if (buf) units.push(buf);
+      if (buf) units.push({ text: buf, sectionTitle: runningSection });
     }
   }
 
-  const chunks: string[] = [];
+  const chunks: DocumentChunk[] = [];
   let current = '';
+  let currentSection: string | null = null;
+  let currentHeadings = new Set<string>();
 
   for (const unit of units) {
-    const candidate = current ? `${current}\n\n${unit}` : unit;
+    const candidate = current ? `${current}\n\n${unit.text}` : unit.text;
     const candidateWords = countWords(candidate);
 
     if (current && candidateWords > maxWords && countWords(current) >= Math.min(minWords, 120)) {
-      chunks.push(current.trim());
+      chunks.push({
+        chunkText: current.trim(),
+        sectionTitle: currentSection,
+        sectionTitlesInChunk: Array.from(currentHeadings),
+      });
       const overlap = takeTailWords(current, overlapWords);
-      current = overlap ? `${overlap}\n\n${unit}` : unit;
+      current = overlap ? `${overlap}\n\n${unit.text}` : unit.text;
+      currentSection = unit.sectionTitle;
+      currentHeadings = new Set(unit.sectionTitle ? [unit.sectionTitle] : []);
     } else {
+      if (!current) {
+        currentSection = unit.sectionTitle;
+      }
+      if (unit.sectionTitle) {
+        currentHeadings.add(unit.sectionTitle);
+      }
       current = candidate;
     }
   }
 
   if (current.trim()) {
-    chunks.push(current.trim());
+    chunks.push({
+      chunkText: current.trim(),
+      sectionTitle: currentSection,
+      sectionTitlesInChunk: Array.from(currentHeadings),
+    });
   }
 
   return chunks;
+}
+
+/**
+ * Splits extracted document text into semantic chunks respecting headings and question boundaries.
+ */
+export function chunkDocumentText(
+  rawText: string,
+  opts: { minWords?: number; maxWords?: number; overlapWords?: number } = {},
+): string[] {
+  return chunkDocumentWithSections(rawText, opts).map((c) => c.chunkText);
 }
 
 export function normalizeQuestionText(text: string): string {
@@ -215,19 +512,42 @@ export function computeQuestionSimilarity(a: string, b: string): number {
   return union > 0 ? intersection / union : 0;
 }
 
-export function deduplicateGeneratedQuestions<T extends { content: string }>(
-  items: T[],
-  existingContents: string[] = [],
-  threshold = 0.72,
-): T[] {
+export type QuestionDedupEntry = string | { content: string; options?: { content: string }[] };
+
+function getOptionsSignature(entry: QuestionDedupEntry): string {
+  if (typeof entry === 'string' || !entry.options || entry.options.length === 0) return '';
+  return entry.options
+    .map((o) => normalizeQuestionText(o.content))
+    .filter(Boolean)
+    .sort()
+    .join('||');
+}
+
+export function deduplicateGeneratedQuestions<
+  T extends { content: string; options?: { content: string }[] },
+>(items: T[], existingItems: QuestionDedupEntry[] = [], threshold = 0.88): T[] {
   const accepted: T[] = [];
-  const seen = [...existingContents];
+  const seen: { content: string; optSig: string }[] = existingItems.map((entry) => ({
+    content: typeof entry === 'string' ? entry : entry.content,
+    optSig: getOptionsSignature(entry),
+  }));
 
   for (const item of items) {
-    const isDuplicate = seen.some((prev) => computeQuestionSimilarity(prev, item.content) >= threshold);
+    const itemOptSig = getOptionsSignature(item);
+    const isDuplicate = seen.some((prev) => {
+      const contentSim = computeQuestionSimilarity(prev.content, item.content);
+      if (contentSim < threshold) return false;
+      // If both have distinct answer choices, keep both (common in Vietnamese MCQ banks with similar stems)
+      if (itemOptSig && prev.optSig) {
+        if (itemOptSig === prev.optSig) return contentSim >= 0.82;
+        const optSim = computeQuestionSimilarity(prev.optSig.replace(/\|\|/g, ' '), itemOptSig.replace(/\|\|/g, ' '));
+        return contentSim >= 0.96 && optSim >= 0.85;
+      }
+      return contentSim >= Math.max(0.92, threshold);
+    });
     if (!isDuplicate) {
       accepted.push(item);
-      seen.push(item.content);
+      seen.push({ content: item.content, optSig: itemOptSig });
     }
   }
 
@@ -242,29 +562,87 @@ export function validateAndNormalizeGeneratedQuestions(
     requestedType: AiQuestionTypeRequest;
     requestedDifficulty: AiDifficultyRequest;
     chunkText: string;
+    defaultSectionTitle?: string | null;
+    imageMap?: Map<string, string> | Record<string, string>;
   },
 ): NormalizedGeneratedQuestion[] {
   const results: NormalizedGeneratedQuestion[] = [];
+  const imageLookup = new Map<string, string>();
+  if (opts.imageMap instanceof Map) {
+    for (const [k, v] of opts.imageMap.entries()) {
+      if (k && v) imageLookup.set(k.toUpperCase(), v);
+    }
+  } else if (opts.imageMap && typeof opts.imageMap === 'object') {
+    for (const [k, v] of Object.entries(opts.imageMap)) {
+      if (k && typeof v === 'string' && v) imageLookup.set(k.toUpperCase(), v);
+    }
+  }
+  const chunkImageIds = extractImageIdsFromText(opts.chunkText).filter((id) =>
+    imageLookup.has(id),
+  );
+
+  const resolveItemImageUrl = (item: Record<string, unknown>, isOnlyItem: boolean): string | null => {
+    const rawId = typeof item['imageId'] === 'string' ? item['imageId'].trim() : '';
+    if (rawId) {
+      const cleanedId = rawId
+        .replace(/^\[\[IMAGE:/i, '')
+        .replace(/\]\]$/, '')
+        .trim()
+        .toUpperCase();
+      if (imageLookup.has(cleanedId)) {
+        return imageLookup.get(cleanedId) ?? null;
+      }
+    }
+    const rawUrl = typeof item['imageUrl'] === 'string' ? item['imageUrl'].trim() : '';
+    if (rawUrl && rawUrl.startsWith('/uploads/')) {
+      return rawUrl;
+    }
+    if (isOnlyItem && chunkImageIds.length === 1) {
+      return imageLookup.get(chunkImageIds[0]) ?? null;
+    }
+    return null;
+  };
 
   for (const raw of rawItems) {
     if (!raw || typeof raw !== 'object') continue;
     const item = raw as Record<string, unknown>;
-    const content = typeof item['content'] === 'string' ? item['content'].trim() : '';
-    if (content.length < 8) continue;
+    const rawContent = typeof item['content'] === 'string' ? item['content'].trim() : '';
+    const content = stripImageMarkers(rawContent);
+    if (content.length < 3) continue;
+    const imageUrl = resolveItemImageUrl(item, rawItems.length === 1);
 
-    // Resolve type
+    // Resolve type without silently throwing away valid multi-format questions in an uploaded file
     const rawType = typeof item['type'] === 'string' ? item['type'].trim().toUpperCase() : '';
+    const hasValidStatements = Array.isArray(item['statements']) && item['statements'].length >= 4;
+    const hasValidNumeric =
+      item['numericConfig'] &&
+      typeof item['numericConfig'] === 'object' &&
+      (item['numericConfig'] as Record<string, unknown>)['correctAnswer'] !== undefined;
+    const rawOptsPreview = Array.isArray(item['options']) ? item['options'] : [];
+
     let resolvedType: ConcreteAiQuestionType = 'SINGLE_CHOICE';
-    if (opts.requestedType !== 'MIXED') {
-      resolvedType = opts.requestedType;
-    } else if (
+    if (
       rawType === 'MULTI_CHOICE' ||
       rawType === 'TRUE_FALSE' ||
       rawType === 'SINGLE_CHOICE' ||
       rawType === 'TRUE_FALSE_GROUP' ||
       rawType === 'SHORT_ANSWER_NUMBER'
     ) {
-      resolvedType = rawType;
+      if (opts.requestedType === 'MIXED' || rawType === opts.requestedType) {
+        resolvedType = rawType;
+      } else if (rawType === 'TRUE_FALSE_GROUP' && hasValidStatements) {
+        resolvedType = 'TRUE_FALSE_GROUP';
+      } else if (rawType === 'SHORT_ANSWER_NUMBER' && hasValidNumeric) {
+        resolvedType = 'SHORT_ANSWER_NUMBER';
+      } else if (rawType === 'TRUE_FALSE' && rawOptsPreview.length === 2) {
+        resolvedType = 'TRUE_FALSE';
+      } else if (rawType === 'MULTI_CHOICE' && rawOptsPreview.length >= 2) {
+        resolvedType = 'MULTI_CHOICE';
+      } else {
+        resolvedType = opts.requestedType;
+      }
+    } else if (opts.requestedType !== 'MIXED') {
+      resolvedType = opts.requestedType;
     }
 
     // Resolve difficulty
@@ -282,24 +660,30 @@ export function validateAndNormalizeGeneratedQuestions(
     }
 
     const explanation =
-      typeof item['explanation'] === 'string' && item['explanation'].trim()
-        ? item['explanation'].trim()
+      typeof item['explanation'] === 'string' && stripImageMarkers(item['explanation']).trim()
+        ? stripImageMarkers(item['explanation'])
         : 'Xem lại trích đoạn nguồn trong tài liệu để đối chiếu.';
 
-    const sourceExcerpt =
+    const sourceExcerptRaw =
       typeof item['sourceExcerpt'] === 'string' && item['sourceExcerpt'].trim()
         ? item['sourceExcerpt'].trim()
         : opts.chunkText.slice(0, 220).trim();
+    const sourceExcerpt = stripImageMarkers(sourceExcerptRaw);
 
     const rawGroupTitle =
-      typeof item['groupTitle'] === 'string' ? item['groupTitle'].replace(/\s+/g, ' ').trim() : '';
+      typeof item['groupTitle'] === 'string' ? stripImageMarkers(item['groupTitle']).replace(/\s+/g, ' ').trim() : '';
     const rawGroupContext =
-      typeof item['groupContext'] === 'string' ? item['groupContext'].trim() : '';
+      typeof item['groupContext'] === 'string' ? stripImageMarkers(item['groupContext']) : '';
+    const fallbackSection = opts.defaultSectionTitle
+      ? opts.defaultSectionTitle.replace(/\s+/g, ' ').trim()
+      : '';
     const groupTitle = rawGroupTitle
       ? rawGroupTitle.slice(0, 200)
-      : rawGroupContext
-        ? `Nhóm câu hỏi: ${rawGroupContext.slice(0, 48).replace(/\s+\S*$/, '').trim() || 'Chung ngữ liệu'}`
-        : null;
+      : fallbackSection
+        ? fallbackSection.slice(0, 200)
+        : rawGroupContext
+          ? `Nhóm câu hỏi: ${rawGroupContext.slice(0, 48).replace(/\s+\S*$/, '').trim() || 'Chung ngữ liệu'}`
+          : null;
     const groupContext = rawGroupContext ? rawGroupContext.slice(0, 6000) : null;
 
     if (resolvedType === 'TRUE_FALSE_GROUP') {
@@ -308,12 +692,12 @@ export function validateAndNormalizeGeneratedQuestions(
         .map((s, idx): NormalizedGeneratedStatement | null => {
           if (!s || typeof s !== 'object') return null;
           const rec = s as Record<string, unknown>;
-          const stmtContent = typeof rec['content'] === 'string' ? rec['content'].trim() : '';
+          const stmtContent =
+            typeof rec['content'] === 'string' ? stripImageMarkers(rec['content']) : '';
           if (!stmtContent) return null;
-          const stmtExp =
-            typeof rec['explanation'] === 'string' && rec['explanation'].trim()
-              ? rec['explanation'].trim()
-              : undefined;
+          const cleanedStmtExp =
+            typeof rec['explanation'] === 'string' ? stripImageMarkers(rec['explanation']) : '';
+          const stmtExp = cleanedStmtExp ? cleanedStmtExp : undefined;
           return {
             label: STATEMENT_LABELS[idx] ?? String.fromCharCode(97 + idx),
             content: stmtContent,
@@ -340,6 +724,7 @@ export function validateAndNormalizeGeneratedQuestions(
         explanation,
         groupTitle,
         groupContext,
+        imageUrl,
         sourceExcerpt,
         chunkText: opts.chunkText,
       });
@@ -401,6 +786,7 @@ export function validateAndNormalizeGeneratedQuestions(
         explanation,
         groupTitle,
         groupContext,
+        imageUrl,
         sourceExcerpt,
         chunkText: opts.chunkText,
       });
@@ -413,7 +799,8 @@ export function validateAndNormalizeGeneratedQuestions(
       .map((o) => {
         if (!o || typeof o !== 'object') return null;
         const rec = o as Record<string, unknown>;
-        const optContent = typeof rec['content'] === 'string' ? rec['content'].trim() : '';
+        const optContent =
+          typeof rec['content'] === 'string' ? stripImageMarkers(rec['content']) : '';
         if (!optContent) return null;
         return {
           content: optContent,
@@ -443,11 +830,11 @@ export function validateAndNormalizeGeneratedQuestions(
         return true;
       });
 
-      if (normalizedOpts.length < 3) continue;
-      if (normalizedOpts.length > 4) {
+      if (normalizedOpts.length < 2) continue;
+      if (normalizedOpts.length > 6) {
         const corrects = normalizedOpts.filter((o) => o.isCorrect);
         const wrongs = normalizedOpts.filter((o) => !o.isCorrect);
-        normalizedOpts = [...corrects.slice(0, 4), ...wrongs].slice(0, 4);
+        normalizedOpts = [...corrects.slice(0, 6), ...wrongs].slice(0, 6);
       }
 
       const correctCount = normalizedOpts.filter((o) => o.isCorrect).length;
@@ -465,9 +852,7 @@ export function validateAndNormalizeGeneratedQuestions(
       }
 
       if (resolvedType === 'MULTI_CHOICE' && correctCount < 2) {
-        if (opts.requestedType === 'MIXED') {
-          resolvedType = 'SINGLE_CHOICE';
-        }
+        resolvedType = 'SINGLE_CHOICE';
       }
     }
 
@@ -479,6 +864,7 @@ export function validateAndNormalizeGeneratedQuestions(
       explanation,
       groupTitle,
       groupContext,
+      imageUrl,
       sourceExcerpt,
       chunkText: opts.chunkText,
     });
@@ -501,6 +887,7 @@ export function allocateCountsAcrossChunks(totalTarget: number, chunkCount: numb
 export interface ChunkGenerationStep {
   chunkText: string;
   count: number | 'ALL';
+  sectionTitle?: string | null;
 }
 
 export function sampleEvenly<T>(items: T[], maxItems: number): T[] {
@@ -514,28 +901,36 @@ export function sampleEvenly<T>(items: T[], maxItems: number): T[] {
 }
 
 export function buildChunkGenerationPlan(
-  allChunks: string[],
+  allChunks: (string | DocumentChunk)[],
   mode: 'AUTO_ALL' | 'FIXED_COUNT',
   targetCount: number,
-  maxChunksAuto = 150,
+  maxChunksAuto = 200,
 ): ChunkGenerationStep[] {
   if (allChunks.length === 0) return [];
 
+  const normalizedChunks: DocumentChunk[] = allChunks.map((c) =>
+    typeof c === 'string'
+      ? { chunkText: c, sectionTitle: null, sectionTitlesInChunk: [] }
+      : c,
+  );
+
   if (mode === 'AUTO_ALL') {
-    const chunksToUse = sampleEvenly(allChunks, maxChunksAuto);
-    return chunksToUse.map((chunkText) => ({
-      chunkText,
+    const chunksToUse = sampleEvenly(normalizedChunks, maxChunksAuto);
+    return chunksToUse.map((c) => ({
+      chunkText: c.chunkText,
       count: 'ALL' as const,
+      sectionTitle: c.sectionTitle,
     }));
   }
 
   const clampedCount = Math.max(1, targetCount);
-  const maxChunksFixed = Math.min(allChunks.length, Math.max(1, Math.min(clampedCount, 100)));
-  const selectedChunks = sampleEvenly(allChunks, maxChunksFixed);
+  const maxChunksFixed = Math.min(normalizedChunks.length, Math.max(1, Math.min(clampedCount, 120)));
+  const selectedChunks = sampleEvenly(normalizedChunks, maxChunksFixed);
   const counts = allocateCountsAcrossChunks(clampedCount, selectedChunks.length);
   return counts.map((count, idx) => ({
-    chunkText: selectedChunks[idx],
+    chunkText: selectedChunks[idx].chunkText,
     count,
+    sectionTitle: selectedChunks[idx].sectionTitle,
   }));
 }
 
@@ -543,8 +938,8 @@ export function splitSourceHighlight(
   contextText: string,
   excerpt: string | null | undefined,
 ): { before: string; match: string | null; after: string } {
-  const cleanContext = (contextText || '').trim();
-  const cleanExcerpt = (excerpt || '').trim();
+  const cleanContext = stripImageMarkers(contextText || '');
+  const cleanExcerpt = stripImageMarkers(excerpt || '');
   if (!cleanExcerpt || !cleanContext) {
     return { before: cleanContext, match: null, after: '' };
   }

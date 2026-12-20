@@ -1134,7 +1134,7 @@ export function TeacherExamFormPage() {
                     onChange={(e) => setAiTutorEnabled(e.target.checked)}
                     className="w-4 h-4 accent-blue-700"
                   />
-                  <span>Cho phép học sinh hỏi AI Gia sư giải thích thêm</span>
+                  <span>Ghi nhận lịch sử hỏi AI Gia sư (học sinh luôn dùng được khi luyện tập &amp; xem kết quả)</span>
                 </label>
                 <label className="flex items-center gap-2.5 text-sm cursor-pointer">
                   <input

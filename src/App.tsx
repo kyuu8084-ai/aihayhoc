@@ -35,6 +35,7 @@ import { StudentProgressMapPage } from './pages/StudentProgressMapPage';
 import { TeacherClassSkillOverviewPage } from './pages/TeacherClassSkillOverviewPage';
 import { TeacherItemAnalysisPage } from './pages/TeacherItemAnalysisPage';
 import { PrivacyPolicyPage } from './pages/PrivacyPolicyPage';
+import { CherryBlossomOverlay } from './components/CherryBlossomOverlay';
 
 function ProtectedRoute({
   allowedRoles,
@@ -81,7 +82,9 @@ export default function App() {
   }, [initAuth]);
 
   return (
-    <Routes>
+    <>
+      <CherryBlossomOverlay />
+      <Routes>
       <Route path="/" element={<LandingPage />} />
       <Route path="/login" element={<AuthPage mode="login" />} />
       <Route path="/register" element={<AuthPage mode="register" />} />
@@ -350,5 +353,6 @@ export default function App() {
 
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
+    </>
   );
 }

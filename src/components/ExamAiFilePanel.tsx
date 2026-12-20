@@ -14,6 +14,7 @@ import {
   BookOpen,
   Check,
   CheckCircle2,
+  Image as ImageIcon,
   Layers,
   Loader2,
   Pencil,
@@ -27,7 +28,7 @@ import {
 import { MathText } from './MathText';
 import { formatDifficulty, formatQuestionType } from './Labels';
 import { useAuthStore } from '../stores/authStore';
-import { splitSourceHighlight } from '../utils/aiQuestionUtils';
+import { splitSourceHighlight, stripImageMarkers } from '../utils/aiQuestionUtils';
 
 const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024;
 const PRESET_COUNTS = [10, 20, 30, 50, 100, 200, 300, 500];
@@ -63,6 +64,7 @@ interface GeneratedQuestionItem {
   id: number;
   batchId: number;
   content: string;
+  imageUrl?: string | null;
   type: AiGeneratedItemType;
   difficulty: 'EASY' | 'MEDIUM' | 'HARD';
   options: GeneratedOption[];
@@ -89,6 +91,7 @@ interface BatchDetail {
     completedChunkIndices?: number[];
     failedChunkIndices?: number[];
     totalChunks?: number;
+    extractedImages?: { id: string; url: string; label: string }[];
   };
   progressStage: 'EXTRACTING' | 'ANALYZING' | 'GENERATING' | 'DONE' | 'FAILED';
   progressMessage: string | null;
@@ -176,6 +179,7 @@ export const ExamAiFilePanel = forwardRef<ExamAiFilePanelHandle, ExamAiFilePanel
       explanation: string;
       groupTitle: string;
       groupContext: string;
+      imageUrl: string;
     } | null>(null);
     const [savingEditId, setSavingEditId] = useState<number | null>(null);
     const [regeneratingId, setRegeneratingId] = useState<number | null>(null);
@@ -453,6 +457,7 @@ export const ExamAiFilePanel = forwardRef<ExamAiFilePanelHandle, ExamAiFilePanel
         explanation: q.explanation ?? '',
         groupTitle: q.groupTitle ?? '',
         groupContext: q.groupContext ?? '',
+        imageUrl: q.imageUrl ?? '',
       });
     };
 
@@ -478,6 +483,7 @@ export const ExamAiFilePanel = forwardRef<ExamAiFilePanelHandle, ExamAiFilePanel
             explanation: editDraft.explanation || null,
             groupTitle: editDraft.groupTitle.trim() || null,
             groupContext: editDraft.groupContext.trim() || null,
+            imageUrl: editDraft.imageUrl.trim() || null,
           }),
         });
         const data = await res.json();
@@ -1286,6 +1292,68 @@ export const ExamAiFilePanel = forwardRef<ExamAiFilePanelHandle, ExamAiFilePanel
                               className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
                             />
                           </div>
+                          <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <label className="font-semibold text-[11px] text-slate-700 dark:text-slate-200 flex items-center gap-1">
+                                <ImageIcon className="w-3 h-3 text-blue-700 dark:text-blue-400" aria-hidden="true" />
+                                <span>Hình ảnh minh họa câu hỏi</span>
+                              </label>
+                              {editDraft.imageUrl && (
+                                <button
+                                  type="button"
+                                  onClick={() => setEditDraft({ ...editDraft, imageUrl: '' })}
+                                  className="text-[11px] font-medium text-red-600 dark:text-red-400 hover:underline"
+                                >
+                                  Gỡ ảnh
+                                </button>
+                              )}
+                            </div>
+                            {editDraft.imageUrl && (
+                              <img
+                                src={editDraft.imageUrl}
+                                alt="Xem trước hình ảnh câu hỏi"
+                                className="max-h-40 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 object-contain p-1"
+                              />
+                            )}
+                            <input
+                              type="text"
+                              value={editDraft.imageUrl}
+                              onChange={(e) => setEditDraft({ ...editDraft, imageUrl: e.target.value })}
+                              placeholder="Chọn ảnh trích xuất bên dưới hoặc dán đường dẫn /uploads/..."
+                              className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
+                            />
+                            {(batchDetail?.config?.extractedImages?.length ?? 0) > 0 && (
+                              <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+                                {batchDetail!.config!.extractedImages!.map((img) => {
+                                  const active = editDraft.imageUrl === img.url;
+                                  return (
+                                    <button
+                                      key={img.id}
+                                      type="button"
+                                      onClick={() =>
+                                        setEditDraft({ ...editDraft, imageUrl: active ? '' : img.url })
+                                      }
+                                      className={`flex flex-col items-center gap-0.5 p-1 rounded border text-[10px] ${
+                                        active
+                                          ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/40'
+                                          : 'border-slate-200 dark:border-slate-700 hover:border-blue-400'
+                                      }`}
+                                      title={img.label}
+                                    >
+                                      <img
+                                        src={img.url}
+                                        alt={img.label}
+                                        className="w-11 h-9 object-contain rounded bg-white"
+                                      />
+                                      <span className="font-mono text-slate-600 dark:text-slate-300">
+                                        {img.label}
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
                           <div className="flex items-center justify-end gap-2">
                             <button
                               type="button"
@@ -1313,6 +1381,16 @@ export const ExamAiFilePanel = forwardRef<ExamAiFilePanelHandle, ExamAiFilePanel
                           <div className="text-sm font-medium text-slate-900 dark:text-slate-100">
                             <MathText text={q.content} />
                           </div>
+                          {q.imageUrl && (
+                            <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 p-1.5 inline-block max-w-full">
+                              <img
+                                src={q.imageUrl}
+                                alt={`Hình minh họa câu ${idx + 1}`}
+                                loading="lazy"
+                                className="max-h-60 w-auto max-w-full object-contain rounded"
+                              />
+                            </div>
+                          )}
 
                           {q.type === 'TRUE_FALSE_GROUP' && q.statements && q.statements.length > 0 ? (
                             <div className="space-y-1 text-xs">
@@ -1440,9 +1518,16 @@ export const ExamAiFilePanel = forwardRef<ExamAiFilePanelHandle, ExamAiFilePanel
                 </button>
               </div>
               <div className="p-5 overflow-y-auto space-y-4 text-sm">
-                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs">
-                  <p className="font-semibold mb-1 text-slate-600 dark:text-slate-300">Câu hỏi đang đối chiếu:</p>
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs space-y-2">
+                  <p className="font-semibold text-slate-600 dark:text-slate-300">Câu hỏi đang đối chiếu:</p>
                   <MathText text={sourceModalQuestion.content} />
+                  {sourceModalQuestion.imageUrl && (
+                    <img
+                      src={sourceModalQuestion.imageUrl}
+                      alt="Hình ảnh đính kèm câu hỏi"
+                      className="max-h-48 w-auto max-w-full object-contain rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-1"
+                    />
+                  )}
                 </div>
 
                 {(() => {
@@ -1462,7 +1547,7 @@ export const ExamAiFilePanel = forwardRef<ExamAiFilePanelHandle, ExamAiFilePanel
                         <>
                           {sourceModalQuestion.sourceExcerpt && (
                             <p className="mb-3 p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200">
-                              <strong>Trích đoạn đối chiếu:</strong> {sourceModalQuestion.sourceExcerpt}
+                              <strong>Trích đoạn đối chiếu:</strong> {stripImageMarkers(sourceModalQuestion.sourceExcerpt)}
                             </p>
                           )}
                           <p className="whitespace-pre-wrap">{seg.before}</p>

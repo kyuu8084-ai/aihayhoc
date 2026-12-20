@@ -19,6 +19,7 @@ import { AccessibilityToolbar } from '../components/AccessibilityToolbar';
 import { AiTutorDrawer } from '../components/AiTutorDrawer';
 import { MathText } from '../components/MathText';
 import { useAuthStore } from '../stores/authStore';
+import { parseTrueFalseSelections } from '../utils/examLogic';
 
 interface SkillProgressItem {
   id: number;
@@ -78,7 +79,15 @@ interface AdaptiveQuestion {
   chapter: string | null;
   hint: string | null;
   explanation: string | null;
+  imageUrl?: string | null;
   options: { id: number; content: string; isCorrect?: boolean }[];
+  statements?: {
+    id: number;
+    label: string;
+    content: string;
+    isCorrectTrue?: boolean;
+    explanation?: string | null;
+  }[];
   unit?: string | null;
   correctAnswer?: number | null;
   attempt: {
@@ -203,6 +212,7 @@ export function StudentProgressMapPage() {
         setActiveIdx(firstIncomplete >= 0 ? firstIncomplete : 0);
         setPickedValues([]);
         setFeedback(null);
+        setTutorOpen(false);
       })
       .catch((err) => setError(err instanceof Error ? err.message : 'Lỗi tải phiên luyện tập.'))
       .finally(() => setLoading(false));
@@ -360,7 +370,70 @@ export function StudentProgressMapPage() {
                 <MathText text={currentQ.content} />
               </div>
 
-              {currentQ.options.length > 0 ? (
+              {currentQ.imageUrl && (
+                <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 p-2 inline-block max-w-full">
+                  <img
+                    src={currentQ.imageUrl}
+                    alt={`Hình minh họa câu hỏi #${currentQ.id}`}
+                    className="max-h-72 w-auto max-w-full object-contain rounded"
+                  />
+                </div>
+              )}
+
+              {currentQ.type === 'TRUE_FALSE_GROUP' && currentQ.statements && currentQ.statements.length > 0 ? (
+                (() => {
+                  const tfMap = parseTrueFalseSelections(pickedValues);
+                  const toggleStatement = (stmtId: number, value: boolean) => {
+                    const nextMap = new Map(tfMap);
+                    nextMap.set(stmtId, value);
+                    setPickedValues(
+                      Array.from(nextMap.entries()).map(([id, val]) => `${id}:${val ? 'T' : 'F'}`),
+                    );
+                  };
+                  return (
+                    <div className="space-y-2.5">
+                      {currentQ.statements.map((stmt) => {
+                        const chosen = tfMap.get(stmt.id);
+                        return (
+                          <div
+                            key={stmt.id}
+                            className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-950/50 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                          >
+                            <div className="text-sm leading-relaxed min-w-0">
+                              <span className="font-mono font-bold mr-1.5">{stmt.label})</span>
+                              <MathText text={stmt.content} />
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => toggleStatement(stmt.id, true)}
+                                className={`px-3 py-1.5 rounded-lg border text-xs font-semibold transition-colors ${
+                                  chosen === true
+                                    ? 'border-emerald-600 bg-emerald-600 text-white'
+                                    : 'border-slate-300 dark:border-slate-700 hover:bg-emerald-50 dark:hover:bg-emerald-950/30'
+                                }`}
+                              >
+                                Đúng
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => toggleStatement(stmt.id, false)}
+                                className={`px-3 py-1.5 rounded-lg border text-xs font-semibold transition-colors ${
+                                  chosen === false
+                                    ? 'border-rose-600 bg-rose-600 text-white'
+                                    : 'border-slate-300 dark:border-slate-700 hover:bg-rose-50 dark:hover:bg-rose-950/30'
+                                }`}
+                              >
+                                Sai
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                })()
+              ) : currentQ.options.length > 0 ? (
                 <div className="space-y-2.5">
                   {currentQ.options.map((opt, idx) => {
                     const val = String(opt.id);
@@ -456,6 +529,7 @@ export function StudentProgressMapPage() {
                     <button
                       type="button"
                       onClick={() => {
+                        setTutorOpen(false);
                         setActiveIdx((i) => i + 1);
                         setPickedValues([]);
                         setFeedback(null);
@@ -489,6 +563,7 @@ export function StudentProgressMapPage() {
 
           {currentQ && (
             <AiTutorDrawer
+              key={`adaptive-${sessionId ?? 'map'}-${currentQ.id}`}
               open={tutorOpen}
               onClose={() => setTutorOpen(false)}
               questionId={currentQ.id}

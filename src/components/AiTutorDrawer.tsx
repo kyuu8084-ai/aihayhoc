@@ -1,5 +1,5 @@
-import { useState, type FormEvent } from 'react';
-import { Loader2, MessageCircleQuestion, Send, Sparkles, X } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { Loader2, MessageCircleQuestion, RotateCcw, Send, Sparkles, X } from 'lucide-react';
 import { useAuthStore } from '../stores/authStore';
 import { MathText } from './MathText';
 
@@ -37,40 +37,91 @@ export function AiTutorDrawer({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const requestSeqRef = useRef(0);
+  const activeQuestionIdRef = useRef(questionId);
+  activeQuestionIdRef.current = questionId;
+
+  const resetSession = useCallback(() => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    requestSeqRef.current += 1;
+    setTurns([]);
+    setInput('');
+    setLoading(false);
+    setError('');
+  }, []);
+
+  // Always start completely fresh whenever the drawer opens/closes or switches question/context
+  useEffect(() => {
+    resetSession();
+    return () => {
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+      requestSeqRef.current += 1;
+    };
+  }, [open, questionId, examId, contextMode, questionContent, resetSession]);
+
   if (!open) return null;
 
   const sendQuestion = async (promptText: string) => {
     const trimmed = promptText.trim();
     if (!trimmed || loading) return;
+
+    const reqQuestionId = questionId;
+    const reqSeq = ++requestSeqRef.current;
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    // Keep history strictly scoped to the current fresh conversation for this single question
+    const currentTurns = turns;
+    const nextHistory: ChatTurn[] = [...currentTurns, { role: 'student', content: trimmed }];
+
     setError('');
     setInput('');
-    const nextHistory: ChatTurn[] = [...turns, { role: 'student', content: trimmed }];
     setTurns(nextHistory);
     setLoading(true);
     try {
       const res = await apiFetch('/api/tutor/ask', {
         method: 'POST',
+        signal: controller.signal,
         body: JSON.stringify({
           examId: examId ?? null,
-          questionId,
+          questionId: reqQuestionId,
           studentQuestion: trimmed,
           contextMode,
-          history: turns,
+          history: currentTurns,
         }),
       });
       const data = await res.json();
+      if (reqSeq !== requestSeqRef.current || activeQuestionIdRef.current !== reqQuestionId) {
+        return;
+      }
       if (!res.ok) throw new Error(data.error || 'Gia sư AI không trả lời được.');
       setTurns([...nextHistory, { role: 'tutor', content: data.reply }]);
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      if (reqSeq !== requestSeqRef.current || activeQuestionIdRef.current !== reqQuestionId) {
+        return;
+      }
       setError(err instanceof Error ? err.message : 'Lỗi kết nối Gia sư AI.');
     } finally {
-      setLoading(false);
+      if (reqSeq === requestSeqRef.current && activeQuestionIdRef.current === reqQuestionId) {
+        setLoading(false);
+        abortControllerRef.current = null;
+      }
     }
   };
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     void sendQuestion(input);
+  };
+
+  const handleClose = () => {
+    resetSession();
+    onClose();
   };
 
   return (
@@ -89,18 +140,32 @@ export function AiTutorDrawer({
                 Gia sư AI giải thích câu hỏi
               </h2>
               <p className="text-[11px] text-slate-600 dark:text-slate-400 truncate">
-                Chỉ trả lời xoay quanh câu hỏi #{questionId}
+                Phiên riêng · chỉ trả lời xoay quanh câu hỏi #{questionId}
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Đóng gia sư AI"
-            className="p-1.5 rounded-lg hover:bg-slate-200/70 dark:hover:bg-slate-800"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-1 shrink-0">
+            {turns.length > 0 && (
+              <button
+                type="button"
+                onClick={resetSession}
+                title="Làm mới cuộc trò chuyện câu này"
+                aria-label="Làm mới cuộc trò chuyện"
+                className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800"
+              >
+                <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">Làm mới</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleClose}
+              aria-label="Đóng gia sư AI"
+              className="p-1.5 rounded-lg hover:bg-slate-200/70 dark:hover:bg-slate-800"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         <div className="px-4 py-2.5 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-xs text-slate-700 dark:text-slate-300 max-h-24 overflow-y-auto">

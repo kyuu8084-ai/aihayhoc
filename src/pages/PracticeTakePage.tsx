@@ -460,6 +460,7 @@ export function PracticeTakePage() {
 
   const handleNext = () => {
     if (!data || !currentItem?.isCorrectFinal) return;
+    setTutorOpen(false);
     if (currentIndex + 1 < data.items.length) {
       setCurrentIndex(currentIndex + 1);
       setFeedbackState('idle');
@@ -1139,7 +1140,7 @@ export function PracticeTakePage() {
               </>
             )}
 
-            {exam.aiTutorEnabled !== false && (currentItem.isCorrectFinal || currentItem.wrongAttempts > 0) && (
+            {(currentItem.isCorrectFinal || currentItem.wrongAttempts > 0) && (
               <div className="flex justify-start">
                 <button
                   type="button"
@@ -1157,6 +1158,7 @@ export function PracticeTakePage() {
                 type="button"
                 disabled={currentIndex === 0}
                 onClick={() => {
+                  setTutorOpen(false);
                   setCurrentIndex((i) => Math.max(0, i - 1));
                   setFeedbackState('idle');
                 }}
@@ -1194,6 +1196,7 @@ export function PracticeTakePage() {
 
       {currentItem && (
         <AiTutorDrawer
+          key={`practice-${exam.id}-${currentItem.questionId}`}
           open={tutorOpen}
           onClose={() => setTutorOpen(false)}
           examId={exam.id}

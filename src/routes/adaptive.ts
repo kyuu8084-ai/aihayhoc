@@ -265,6 +265,13 @@ router.post('/adaptive/start', requireAuth, async (req: AuthRequest, res) => {
       .where(eq(studentMastery.studentId, userId));
     const masteryBySkill = new Map(masteryRows.map((m) => [m.skillTagId, m.masteryScore]));
 
+    const supportedTypes = [
+      'SINGLE_CHOICE',
+      'MULTI_CHOICE',
+      'TRUE_FALSE',
+      'TRUE_FALSE_GROUP',
+      'SHORT_ANSWER_NUMBER',
+    ];
     const candidateQuestions = await db
       .select({
         id: questions.id,
@@ -273,7 +280,11 @@ router.post('/adaptive/start', requireAuth, async (req: AuthRequest, res) => {
         chapter: questions.chapter,
       })
       .from(questions)
-      .where(subjectId ? eq(questions.subjectId, subjectId) : undefined);
+      .where(
+        subjectId
+          ? and(eq(questions.subjectId, subjectId), inArray(questions.type, supportedTypes))
+          : inArray(questions.type, supportedTypes),
+      );
 
     if (candidateQuestions.length === 0) {
       res.status(400).json({ error: 'Chưa có câu hỏi phù hợp trong ngân hàng để tạo bài luyện.' });
@@ -630,6 +641,10 @@ router.get('/teacher/classes/:id/skill-overview', requireAuth, requireRole('TEAC
 router.get('/classes/:id/leaderboard', requireAuth, async (req: AuthRequest, res) => {
   try {
     const classId = Number(req.params['id']);
+    if (!Number.isInteger(classId) || classId <= 0) {
+      res.status(400).json({ error: 'ID lớp học không hợp lệ.' });
+      return;
+    }
     const [cls] = await db.select().from(classes).where(eq(classes.id, classId)).limit(1);
     if (!cls) {
       res.status(404).json({ error: 'Không tìm thấy lớp học.' });
